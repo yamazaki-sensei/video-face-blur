@@ -1,0 +1,3 @@
+# ONNX Runtime の配布バイナリが macOS 13.4 向けにビルドされているため合わせる
+[env]
+MACOSX_DEPLOYMENT_TARGET = "13.4"

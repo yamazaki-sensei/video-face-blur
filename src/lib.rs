@@ -1,0 +1,6 @@
+//! 動画内の人の顔を自動検出してぼかしを入れ、H.264 の MP4 として書き出す。
+
+pub mod blur;
+pub mod detector;
+pub mod pipeline;
+pub mod video_io;

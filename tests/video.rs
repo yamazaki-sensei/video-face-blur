@@ -1,0 +1,276 @@
+//! ffmpeg を使った入出力形式と CLI のテスト。ffmpeg がない環境ではスキップする。
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::OnceLock;
+use std::sync::atomic::AtomicBool;
+
+use face_blur::pipeline::{Options, process_video};
+use face_blur::video_io::{EncodeOptions, Rate, probe, require_ffmpeg};
+use serde_json::Value;
+
+fn has_ffmpeg() -> bool {
+    let ok = require_ffmpeg().is_ok();
+    if !ok {
+        eprintln!("ffmpeg が必要なのでスキップします");
+    }
+    ok
+}
+
+fn ffmpeg(args: &[&str]) -> bool {
+    Command::new("ffmpeg")
+        .args(["-v", "error", "-y"])
+        .args(args)
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// MP4 / H.264 / 1920x1080 / 30fps / AAC 音声つきの 2 秒の動画。
+fn sample_1080p() -> &'static Path {
+    static SAMPLE: OnceLock<(tempfile::TempDir, PathBuf)> = OnceLock::new();
+    &SAMPLE
+        .get_or_init(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("sample.mp4");
+            assert!(ffmpeg(&[
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=1920x1080:rate=30:duration=2",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000:duration=2",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-shortest",
+                path.to_str().unwrap(),
+            ]));
+            (dir, path)
+        })
+        .1
+}
+
+fn streams(path: &Path) -> Vec<Value> {
+    let out = Command::new("ffprobe")
+        .args(["-v", "error", "-count_frames", "-show_streams", "-print_format", "json"])
+        .arg(path)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}: {}",
+        path.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    v["streams"].as_array().unwrap().clone()
+}
+
+fn fast() -> Options {
+    Options {
+        encode: EncodeOptions {
+            preset: "ultrafast".into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+fn run(input: &Path, output: &Path, opts: &Options) -> face_blur::pipeline::Stats {
+    process_video(input, output, opts, None, &AtomicBool::new(false)).unwrap()
+}
+
+#[test]
+fn probe_1080p30() {
+    if !has_ffmpeg() {
+        return;
+    }
+    let info = probe(sample_1080p()).unwrap();
+    assert_eq!((info.width, info.height), (1920, 1080));
+    assert_eq!(info.fps, Rate::new(30, 1));
+    assert_eq!(info.frame_count, Some(60));
+    assert_eq!(info.audio_codec.as_deref(), Some("aac"));
+}
+
+#[test]
+fn output_is_h264_1080p30_mp4_with_audio() {
+    if !has_ffmpeg() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out.mp4");
+    let stats = run(sample_1080p(), &out, &fast());
+    assert_eq!(stats.frames, 60);
+
+    let streams = streams(&out);
+    let video = streams.iter().find(|s| s["codec_type"] == "video").unwrap();
+    let audio = streams.iter().find(|s| s["codec_type"] == "audio").unwrap();
+    assert_eq!(video["codec_name"], "h264");
+    assert_eq!(
+        (video["width"].as_u64(), video["height"].as_u64()),
+        (Some(1920), Some(1080))
+    );
+    assert_eq!(video["pix_fmt"], "yuv420p");
+    assert_eq!(
+        Rate::parse(video["avg_frame_rate"].as_str().unwrap()),
+        Some(Rate::new(30, 1))
+    );
+    assert_eq!(video["nb_read_frames"], "60", "フレームが欠けない");
+    assert_eq!(audio["codec_name"], "aac");
+}
+
+#[test]
+fn no_audio_option() {
+    if !has_ffmpeg() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out.mp4");
+    run(
+        sample_1080p(),
+        &out,
+        &Options {
+            keep_audio: false,
+            ..fast()
+        },
+    );
+    let kinds: Vec<_> = streams(&out)
+        .iter()
+        .map(|s| s["codec_type"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(kinds, vec!["video"]);
+}
+
+#[test]
+fn rotated_phone_video_keeps_display_orientation() {
+    if !has_ffmpeg() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (base, src) = (dir.path().join("base.mp4"), dir.path().join("rotated.mp4"));
+    assert!(ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=320x240:rate=30:duration=0.5",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+        base.to_str().unwrap(),
+    ]));
+    // スマホの縦撮り動画と同じく、回転は表示行列のメタデータとして持たせる
+    if !ffmpeg(&[
+        "-display_rotation",
+        "90",
+        "-i",
+        base.to_str().unwrap(),
+        "-c",
+        "copy",
+        src.to_str().unwrap(),
+    ]) {
+        eprintln!("この ffmpeg は -display_rotation に未対応なのでスキップします");
+        return;
+    }
+    let info = probe(&src).unwrap();
+    assert_eq!((info.width, info.height), (240, 320));
+    let out = dir.path().join("out.mp4");
+    run(&src, &out, &fast());
+    let streams = streams(&out);
+    let video = streams.iter().find(|s| s["codec_type"] == "video").unwrap();
+    assert_eq!(
+        (video["width"].as_u64(), video["height"].as_u64()),
+        (Some(240), Some(320))
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn videotoolbox_encoder_and_coreml() {
+    use face_blur::detector::Accel;
+    use face_blur::video_io::Encoder;
+    if !has_ffmpeg() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out.mp4");
+    let mut opts = fast();
+    opts.encode.encoder = Encoder::Videotoolbox;
+    opts.detector.accel = Accel::Coreml;
+    let stats = run(sample_1080p(), &out, &opts);
+    assert_eq!(stats.frames, 60);
+    let streams = streams(&out);
+    let video = streams.iter().find(|s| s["codec_type"] == "video").unwrap();
+    assert_eq!(video["codec_name"], "h264");
+    assert_eq!(video["pix_fmt"], "yuv420p");
+    assert_eq!(video["nb_read_frames"], "60");
+}
+
+// ---- CLI --------------------------------------------------------------------
+
+fn cli(args: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_face-blur"))
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn cli_missing_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = cli(&[dir.path().join("nope.mp4").to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("入力ファイルがありません"));
+}
+
+#[test]
+fn cli_refuses_to_overwrite() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("in.mp4");
+    std::fs::write(&src, b"x").unwrap();
+    std::fs::write(dir.path().join("in_blurred.mp4"), b"x").unwrap();
+    let out = cli(&[src.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("-y"));
+}
+
+#[test]
+fn cli_rejects_bad_threshold() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("in.mp4");
+    std::fs::write(&src, b"x").unwrap();
+    let out = cli(&[src.to_str().unwrap(), "--threshold", "1.5"]);
+    assert_eq!(out.status.code(), Some(2));
+}
+
+#[test]
+fn cli_end_to_end() {
+    if !has_ffmpeg() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("result.mp4");
+    let res = cli(&[
+        sample_1080p().to_str().unwrap(),
+        "-o",
+        out.to_str().unwrap(),
+        "-q",
+        "--preset",
+        "ultrafast",
+        "--mode",
+        "mosaic",
+        "--detect-every",
+        "2",
+    ]);
+    assert_eq!(res.status.code(), Some(0), "{}", String::from_utf8_lossy(&res.stderr));
+    assert!(std::fs::metadata(&out).unwrap().len() > 0);
+}

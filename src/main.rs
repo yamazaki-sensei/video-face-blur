@@ -1,0 +1,214 @@
+//! コマンドラインエントリポイント: face-blur INPUT [-o OUTPUT] [options]
+
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use clap::Parser;
+
+use face_blur::blur::{BlurOptions, Mode, Shape};
+use face_blur::detector::{Accel, DetectorOptions};
+use face_blur::pipeline::{Interrupted, Options, console_progress, process_video};
+use face_blur::video_io::{EncodeOptions, Encoder, FfmpegNotFound};
+
+const PRESETS: [&str; 9] = [
+    "ultrafast",
+    "superfast",
+    "veryfast",
+    "faster",
+    "fast",
+    "medium",
+    "slow",
+    "slower",
+    "veryslow",
+];
+
+/// 動画内の人の顔を自動検出してぼかしを入れ、H.264 の MP4 として書き出す
+#[derive(Parser, Debug)]
+#[command(name = "face-blur", version)]
+struct Args {
+    /// 入力動画ファイル
+    input: PathBuf,
+
+    /// 出力ファイル (既定: <入力名>_blurred.mp4)
+    #[arg(short, long)]
+    output: Option<PathBuf>,
+
+    /// 出力ファイルが存在する場合に上書きする
+    #[arg(short = 'y', long)]
+    overwrite: bool,
+
+    /// ぼかし方
+    #[arg(long, value_enum, default_value = "gaussian", help_heading = "ぼかし")]
+    mode: Mode,
+
+    /// ぼかしの強さ。大きいほど強い
+    #[arg(long, default_value_t = 1.0, help_heading = "ぼかし")]
+    strength: f32,
+
+    /// 顔の矩形を広げる割合
+    #[arg(long, default_value_t = 0.25, allow_negative_numbers = true, help_heading = "ぼかし")]
+    padding: f32,
+
+    /// ぼかす領域の形
+    #[arg(long, value_enum, default_value = "ellipse", help_heading = "ぼかし")]
+    shape: Shape,
+
+    /// 検出スコアのしきい値 0〜1。下げると取りこぼしが減り誤検出が増える
+    #[arg(long, default_value_t = 0.6, help_heading = "顔検出")]
+    threshold: f32,
+
+    /// 検出時の縮小幅(px)。小さい顔を拾うなら 1920 など、0 で縮小なし
+    #[arg(long, default_value_t = 1280, help_heading = "顔検出")]
+    detect_width: u32,
+
+    /// 前後何フレームの検出結果を補完に使うか。ちらつき防止
+    #[arg(long, default_value_t = 5, help_heading = "顔検出")]
+    hold: usize,
+
+    /// 何フレームに 1 回顔を検出するか。2〜3 にすると CPU 使用量が減る(--hold は自動で N-1 以上になる)
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..), help_heading = "顔検出")]
+    detect_every: u32,
+
+    /// 顔検出の推論に使うスレッド数
+    #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u32).range(1..), help_heading = "顔検出")]
+    threads: u32,
+
+    /// 顔検出の推論を行う場所。coreml は macOS のみ
+    #[arg(long, value_enum, default_value = "cpu", help_heading = "顔検出")]
+    accel: Accel,
+
+    /// エンコーダ。videotoolbox は macOS のハードウェアエンコーダで CPU をほとんど使わない
+    #[arg(long, value_enum, default_value = "x264", help_heading = "出力エンコード")]
+    encoder: Encoder,
+
+    /// 画質。x264 の CRF (小さいほど高画質)。videotoolbox ではおおよその品質に換算する
+    #[arg(long, default_value_t = 18, help_heading = "出力エンコード")]
+    crf: i32,
+
+    /// x264 のプリセット
+    #[arg(long, default_value = "medium", value_parser = PRESETS, help_heading = "出力エンコード")]
+    preset: String,
+
+    /// 音声を出力に含めない
+    #[arg(long, help_heading = "出力エンコード")]
+    no_audio: bool,
+
+    /// デコードにハードウェア (VideoToolbox) を使わない
+    #[arg(long, help_heading = "出力エンコード")]
+    no_hw_decode: bool,
+
+    /// 検出結果 (矩形・スコア・特徴点) を JSON Lines でこのファイルに書き出す。誤検出の調査用
+    #[arg(long, value_name = "FILE", help_heading = "顔検出")]
+    dump_detections: Option<PathBuf>,
+
+    /// 進捗を表示しない
+    #[arg(short, long)]
+    quiet: bool,
+}
+
+fn default_output(input: &Path) -> PathBuf {
+    let stem = input.file_stem().unwrap_or_default().to_string_lossy();
+    input.with_file_name(format!("{stem}_blurred.mp4"))
+}
+
+fn usage_error(msg: impl std::fmt::Display) -> ExitCode {
+    eprintln!("エラー: {msg}");
+    ExitCode::from(2)
+}
+
+fn main() -> ExitCode {
+    let args = Args::parse();
+    let output = args.output.clone().unwrap_or_else(|| default_output(&args.input));
+
+    if !args.input.is_file() {
+        return usage_error(format!("入力ファイルがありません: {}", args.input.display()));
+    }
+    if output.exists() && !args.overwrite {
+        return usage_error(format!(
+            "出力ファイルが既に存在します: {} (上書きするには -y)",
+            output.display()
+        ));
+    }
+    if args.threshold.is_nan() || args.threshold <= 0.0 || args.threshold >= 1.0 {
+        return usage_error("--threshold は 0 より大きく 1 より小さい値にしてください");
+    }
+    if args.strength.is_nan() || args.strength <= 0.0 {
+        return usage_error("--strength は正の値にしてください");
+    }
+    if !(0..=51).contains(&args.crf) {
+        return usage_error("--crf は 0〜51 で指定してください");
+    }
+
+    let opts = Options {
+        blur: BlurOptions {
+            mode: args.mode,
+            strength: args.strength,
+            padding: args.padding.max(0.0),
+            shape: args.shape,
+        },
+        detector: DetectorOptions {
+            score_threshold: args.threshold,
+            detect_width: args.detect_width,
+            threads: args.threads as usize,
+            accel: args.accel,
+        },
+        hold_frames: args.hold,
+        detect_every: args.detect_every as usize,
+        encode: EncodeOptions {
+            encoder: args.encoder,
+            crf: args.crf as u8,
+            preset: args.preset.clone(),
+        },
+        keep_audio: !args.no_audio,
+        hw_decode: !args.no_hw_decode,
+        detections_log: args.dump_detections.clone(),
+    };
+
+    if let Some(parent) = output.parent().filter(|p| !p.as_os_str().is_empty())
+        && let Err(e) = std::fs::create_dir_all(parent)
+    {
+        eprintln!("エラー: 出力先のフォルダを作れません: {}: {e}", parent.display());
+        return ExitCode::from(1);
+    }
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    {
+        let cancel = cancel.clone();
+        let _ = ctrlc::set_handler(move || cancel.store(true, Ordering::Relaxed));
+    }
+
+    let mut progress = console_progress();
+    let progress: Option<&mut dyn FnMut(u64, Option<u64>)> = if args.quiet { None } else { Some(&mut progress) };
+    match process_video(&args.input, &output, &opts, progress, &cancel) {
+        Ok(stats) => {
+            if !args.quiet {
+                let info = &stats.info;
+                eprintln!(
+                    "\n完了: {}\n  {}x{} / {:.3} fps / {} フレーム(顔をぼかしたフレーム: {})/ {:.1} 秒",
+                    output.display(),
+                    info.width,
+                    info.height,
+                    info.fps.as_f64(),
+                    stats.frames,
+                    stats.frames_with_faces,
+                    stats.elapsed
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) if e.is::<Interrupted>() => {
+            eprintln!("\n中断しました");
+            ExitCode::from(130)
+        }
+        Err(e) if e.is::<FfmpegNotFound>() => {
+            eprintln!("\nエラー: {e}");
+            ExitCode::from(1)
+        }
+        Err(e) => {
+            eprintln!("\nエラー: {e:#}");
+            ExitCode::from(1)
+        }
+    }
+}
