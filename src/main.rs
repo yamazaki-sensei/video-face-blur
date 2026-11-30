@@ -99,6 +99,10 @@ struct Args {
     #[arg(long, default_value = "medium", value_parser = PRESETS, help_heading = "出力エンコード")]
     preset: String,
 
+    /// 出力のビットレートを元動画以下に抑えない(既定では元動画のビットレートを上限にする)
+    #[arg(long, help_heading = "出力エンコード")]
+    no_bitrate_cap: bool,
+
     /// 音声を出力に含めない
     #[arg(long, help_heading = "出力エンコード")]
     no_audio: bool,
@@ -174,6 +178,7 @@ fn main() -> ExitCode {
             encoder: args.encoder,
             crf: args.crf as u8,
             preset: args.preset.clone(),
+            cap_bitrate: !args.no_bitrate_cap,
         },
         keep_audio: !args.no_audio,
         hw_decode: !args.no_hw_decode,
