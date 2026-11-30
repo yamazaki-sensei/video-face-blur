@@ -15,7 +15,7 @@ use std::time::Instant;
 use anyhow::{Result, anyhow, bail};
 
 use crate::blur::{BlurOptions, Blurrer};
-use crate::detector::{Detect, DetectorOptions, FaceBox, Frame, YuNet};
+use crate::detector::{Detect, DetectorOptions, FaceBox, Frame, Source, create_detector};
 use crate::video_io::{EncodeOptions, FrameReader, FrameSink, FrameSource, VideoInfo, VideoWriter, probe};
 
 #[derive(Debug, Clone)]
@@ -78,20 +78,20 @@ pub fn process_video(
         bail!("入力と出力に同じファイルは指定できません");
     }
     let info = probe(input)?;
-    let yunet = YuNet::new(info.width, info.height, &opts.detector)?;
+    let inner = create_detector(info.width, info.height, &opts.detector)?;
     let mut detector: Box<dyn Detect> = match &opts.detections_log {
         Some(path) => {
             let file =
                 File::create(path).map_err(|e| anyhow!("検出結果の出力先を作れません: {}: {e}", path.display()))?;
             Box::new(LoggingDetector {
-                inner: yunet,
+                inner,
                 out: BufWriter::new(file),
                 every: opts.detect_every.max(1) as u64,
                 calls: 0,
                 fps: info.fps.as_f64(),
             })
         }
-        None => Box::new(yunet),
+        None => inner,
     };
     let mut blurrer = Blurrer::new(opts.blur.clone());
 
@@ -265,11 +265,15 @@ impl<D: Detect, O: Write> Detect for LoggingDetector<D, O> {
             let faces: Vec<_> = faces
                 .iter()
                 .map(|f| {
-                    serde_json::json!({
+                    let mut v = serde_json::json!({
                         "x": round(f.x), "y": round(f.y), "w": round(f.w), "h": round(f.h),
                         "score": (f.score * 1000.0).round() / 1000.0,
-                        "landmarks": f.landmarks.map(|[x, y]| [round(x), round(y)]),
-                    })
+                        "source": f.source.name(),
+                    });
+                    if f.source == Source::YuNet {
+                        v["landmarks"] = serde_json::json!(f.landmarks.map(|[x, y]| [round(x), round(y)]));
+                    }
+                    v
                 })
                 .collect();
             let line = serde_json::json!({
@@ -398,6 +402,7 @@ mod tests {
         h: 2.0,
         score: 1.0,
         landmarks: [[0.0; 2]; 5],
+        source: Source::YuNet,
     };
 
     impl Detect for FakeDetector {

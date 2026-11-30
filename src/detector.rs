@@ -1,6 +1,7 @@
-//! YuNet (OpenCV Zoo) による顔検出。ONNX Runtime で推論する。
+//! 顔検出。YuNet (OpenCV Zoo) を ONNX Runtime で推論するほか、macOS では Apple Vision も使える
+//! ([`crate::vision`])。
 //!
-//! 前処理・後処理は OpenCV の `FaceDetectorYN` (modules/objdetect/src/face_detect.cpp) と同じ:
+//! YuNet の前処理・後処理は OpenCV の `FaceDetectorYN` (modules/objdetect/src/face_detect.cpp) と同じ:
 //! BGR の float32 (正規化なし) を 32 の倍数までゼロで埋めて入力し、
 //! stride 8/16/32 の出力から矩形とスコアを復元して NMS をかける。
 
@@ -16,6 +17,18 @@ const STRIDES: [usize; 3] = [8, 16, 32];
 const NMS_THRESHOLD: f32 = 0.3;
 const TOP_K: usize = 5000;
 
+// 顔の形による誤検出の除外 (plausible_face)。
+// ハンドル中央のエンブレムなどは、正方形に近い矩形の中に目が狭く並ぶ形で検出されることが多い。
+// 実際の顔は縦長 (h/w がおよそ 1.25) で、目の間隔は幅のおよそ 0.35。
+/// これより縦横比 (h/w) が小さく、かつ
+const SHAPE_MIN_ASPECT: f32 = 1.05;
+/// 目の間隔 / 幅 がこれより小さい検出を捨てる
+const SHAPE_MIN_EYE_RATIO: f32 = 0.30;
+/// スコアがこれ以上の検出は形によらず残す(うつむいた顔などを落とさないため)
+const SHAPE_EXEMPT_SCORE: f32 = 0.8;
+/// フレームの端からこの距離 (元フレームの px) 以内にかかる検出は残す。切れた顔は縦横比が崩れるため
+const EDGE_MARGIN: f32 = 4.0;
+
 /// 元フレーム座標の矩形 (x, y, w, h) と検出スコア・顔の特徴点
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct FaceBox {
@@ -24,8 +37,27 @@ pub struct FaceBox {
     pub w: f32,
     pub h: f32,
     pub score: f32,
-    /// 右目・左目・鼻先・右口角・左口角 (画像上の左から見た向きではなく本人から見た左右)
+    /// 右目・左目・鼻先・右口角・左口角 (画像上の左から見た向きではなく本人から見た左右)。
+    /// Vision の検出では特徴点を求めないので 0 のまま
     pub landmarks: [[f32; 2]; 5],
+    /// どの検出器で見つけたか
+    pub source: Source,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Source {
+    #[default]
+    YuNet,
+    Vision,
+}
+
+impl Source {
+    pub fn name(self) -> &'static str {
+        match self {
+            Source::YuNet => "yunet",
+            Source::Vision => "vision",
+        }
+    }
 }
 
 /// BGR (H, W, 3) のフレーム
@@ -40,6 +72,55 @@ pub trait Detect {
     fn detect(&mut self, frame: Frame<'_>) -> Result<Vec<FaceBox>>;
 }
 
+impl<T: Detect + ?Sized> Detect for Box<T> {
+    fn detect(&mut self, frame: Frame<'_>) -> Result<Vec<FaceBox>> {
+        (**self).detect(frame)
+    }
+}
+
+/// 使う顔検出器
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum DetectorKind {
+    /// Apple Vision だけを使う (macOS のみ)
+    Vision,
+    /// Apple Vision の検出に、YuNet のスコアが高い検出を加える (macOS のみ)
+    Combined,
+    /// YuNet だけを使う
+    Yunet,
+}
+
+impl Default for DetectorKind {
+    /// macOS では vision、それ以外では yunet
+    fn default() -> Self {
+        if cfg!(target_os = "macos") {
+            DetectorKind::Vision
+        } else {
+            DetectorKind::Yunet
+        }
+    }
+}
+
+impl DetectorKind {
+    /// YuNet の検出スコアのしきい値の既定値。
+    /// combined では Vision が見逃した顔を補うだけなので、誤検出の少ない高スコアの検出だけを使う
+    pub fn default_threshold(self) -> f32 {
+        match self {
+            DetectorKind::Combined => 0.8,
+            DetectorKind::Vision | DetectorKind::Yunet => 0.6,
+        }
+    }
+
+    /// YuNet の検出時の縮小幅の既定値。
+    /// combined では小さい顔は Vision が拾うので、YuNet は小さめの画像で動かす。
+    /// 1280 だと Vision と同時に動かしたときに Vision が 1.5 倍ほど遅くなり、拾える顔も変わらなかった
+    pub fn default_detect_width(self) -> u32 {
+        match self {
+            DetectorKind::Combined => 960,
+            DetectorKind::Vision | DetectorKind::Yunet => 1280,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
 pub enum Accel {
     /// CPU で推論する
@@ -51,28 +132,79 @@ pub enum Accel {
 
 #[derive(Debug, Clone)]
 pub struct DetectorOptions {
+    pub kind: DetectorKind,
+    /// YuNet の検出スコアのしきい値。以下の項目も YuNet だけに効く
     pub score_threshold: f32,
     /// 検出時にこの幅まで縮小してから推論する。0 以下または元の幅以上なら縮小しない
     pub detect_width: u32,
     /// 推論に使うスレッド数
     pub threads: usize,
     pub accel: Accel,
+    /// 顔の形 (縦横比と目の間隔) が顔らしくない検出を捨てる
+    pub shape_check: bool,
 }
 
 impl Default for DetectorOptions {
     fn default() -> Self {
+        let kind = DetectorKind::default();
         Self {
-            score_threshold: 0.6,
-            detect_width: 1280,
+            kind,
+            score_threshold: kind.default_threshold(),
+            detect_width: kind.default_detect_width(),
             threads: 2,
             accel: Accel::Cpu,
+            shape_check: true,
         }
     }
+}
+
+/// frame_w x frame_h のフレームを検出するための、opts.kind の検出器を作る。
+pub fn create_detector(frame_w: u32, frame_h: u32, opts: &DetectorOptions) -> Result<Box<dyn Detect>> {
+    #[cfg(target_os = "macos")]
+    {
+        use crate::vision::{Combined, Vision};
+        Ok(match opts.kind {
+            DetectorKind::Combined => Box::new(Combined::new(
+                Vision::new(frame_w, frame_h)?,
+                YuNet::new(frame_w, frame_h, opts)?,
+            )),
+            DetectorKind::Vision => Box::new(Vision::new(frame_w, frame_h)?),
+            DetectorKind::Yunet => Box::new(YuNet::new(frame_w, frame_h, opts)?),
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    match opts.kind {
+        DetectorKind::Yunet => Ok(Box::new(YuNet::new(frame_w, frame_h, opts)?)),
+        DetectorKind::Combined | DetectorKind::Vision => {
+            anyhow::bail!("--detector combined / vision は macOS でのみ使えます (--detector yunet を指定してください)")
+        }
+    }
+}
+
+/// 検出が顔らしい形かどうか。座標は元フレームのもの。
+fn plausible_face(b: &FaceBox, frame_w: f32, frame_h: f32) -> bool {
+    if b.score >= SHAPE_EXEMPT_SCORE {
+        return true;
+    }
+    let at_edge = b.x <= EDGE_MARGIN
+        || b.y <= EDGE_MARGIN
+        || b.x + b.w >= frame_w - EDGE_MARGIN
+        || b.y + b.h >= frame_h - EDGE_MARGIN;
+    if at_edge {
+        return true;
+    }
+    let [re, le] = [b.landmarks[0], b.landmarks[1]];
+    let eye_dist = (le[0] - re[0]).hypot(le[1] - re[1]);
+    !(b.h / b.w < SHAPE_MIN_ASPECT && eye_dist / b.w < SHAPE_MIN_EYE_RATIO)
 }
 
 pub struct YuNet {
     session: Session,
     score_threshold: f32,
+    shape_check: bool,
+    /// 元フレームのサイズ
+    frame_w: u32,
+    frame_h: u32,
     /// 縮小後のサイズ
     in_w: u32,
     in_h: u32,
@@ -138,6 +270,9 @@ impl YuNet {
         Ok(Self {
             session,
             score_threshold: opts.score_threshold,
+            shape_check: opts.shape_check,
+            frame_w,
+            frame_h,
             in_w,
             in_h,
             pad_w,
@@ -226,6 +361,7 @@ impl Detect for YuNet {
             );
         }
         let kept = nms(&cands, NMS_THRESHOLD, TOP_K);
+        let (fw, fh) = (self.frame_w as f32, self.frame_h as f32);
         Ok(kept
             .into_iter()
             .map(|c| FaceBox {
@@ -235,8 +371,10 @@ impl Detect for YuNet {
                 h: c.b.h / self.scale_y,
                 score: c.score,
                 landmarks: c.b.landmarks.map(|[x, y]| [x / self.scale_x, y / self.scale_y]),
+                source: Source::YuNet,
             })
             .filter(|b| b.w > 1.0 && b.h > 1.0)
+            .filter(|b| !self.shape_check || plausible_face(b, fw, fh))
             .collect())
     }
 }
@@ -285,6 +423,7 @@ fn decode_stride(
                     h,
                     score,
                     landmarks,
+                    source: Source::YuNet,
                 },
                 score,
             });
@@ -366,6 +505,58 @@ mod tests {
         assert_eq!(xs, vec![10.0, 300.0]);
     }
 
+    /// (x, y, w, h) の矩形に、目の間隔が幅 × eye_ratio の目を水平に置いた検出
+    fn face(x: f32, y: f32, w: f32, h: f32, eye_ratio: f32, score: f32) -> FaceBox {
+        let (cx, ey) = (x + w / 2.0, y + h * 0.4);
+        let half = w * eye_ratio / 2.0;
+        let mut landmarks = [[cx, y + h * 0.6]; 5];
+        landmarks[0] = [cx - half, ey];
+        landmarks[1] = [cx + half, ey];
+        FaceBox {
+            x,
+            y,
+            w,
+            h,
+            score,
+            landmarks,
+            source: Source::YuNet,
+        }
+    }
+
+    #[test]
+    fn shape_check_rejects_square_box_with_close_eyes() {
+        let (fw, fh) = (1920.0, 1080.0);
+        // sample.mp4 の 25.7 秒付近、ハンドル中央の誤検出
+        let wheel = FaceBox {
+            x: 852.7,
+            y: 597.5,
+            w: 191.1,
+            h: 178.2,
+            score: 0.62,
+            landmarks: [
+                [904.7, 697.3],
+                [945.4, 678.4],
+                [925.9, 720.7],
+                [933.9, 739.4],
+                [961.2, 723.0],
+            ],
+            source: Source::YuNet,
+        };
+        assert!(!plausible_face(&wheel, fw, fh));
+        assert!(!plausible_face(&face(800.0, 500.0, 200.0, 200.0, 0.25, 0.7), fw, fh));
+        // 実際の顔: 縦長で目の間隔が広い
+        assert!(plausible_face(&face(800.0, 500.0, 100.0, 125.0, 0.35, 0.65), fw, fh));
+        // 正方形でも目の間隔が広ければ残す
+        assert!(plausible_face(&face(800.0, 500.0, 200.0, 200.0, 0.40, 0.65), fw, fh));
+        // 縦長なら目の間隔が狭くても残す(横顔)
+        assert!(plausible_face(&face(800.0, 500.0, 100.0, 130.0, 0.15, 0.65), fw, fh));
+        // フレームの端で切れている顔は残す
+        assert!(plausible_face(&face(800.0, 0.0, 200.0, 150.0, 0.25, 0.65), fw, fh));
+        assert!(plausible_face(&face(1720.0, 500.0, 200.0, 150.0, 0.25, 0.65), fw, fh));
+        // スコアが高ければ残す
+        assert!(plausible_face(&face(800.0, 500.0, 200.0, 200.0, 0.25, 0.85), fw, fh));
+    }
+
     #[test]
     fn runs_model_on_blank_frame() {
         let (w, h) = (640u32, 360u32);
@@ -375,6 +566,7 @@ mod tests {
             h,
             &DetectorOptions {
                 detect_width: 320,
+                score_threshold: 0.6,
                 ..Default::default()
             },
         )

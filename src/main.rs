@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use clap::Parser;
 
 use face_blur::blur::{BlurOptions, Mode, Shape};
-use face_blur::detector::{Accel, DetectorOptions};
+use face_blur::detector::{Accel, DetectorKind, DetectorOptions};
 use face_blur::pipeline::{Interrupted, Options, console_progress, process_video};
 use face_blur::video_io::{EncodeOptions, Encoder, FfmpegNotFound};
 
@@ -55,13 +55,17 @@ struct Args {
     #[arg(long, value_enum, default_value = "ellipse", help_heading = "ぼかし")]
     shape: Shape,
 
-    /// 検出スコアのしきい値 0〜1。下げると取りこぼしが減り誤検出が増える
-    #[arg(long, default_value_t = 0.6, help_heading = "顔検出")]
-    threshold: f32,
+    /// 顔検出器。vision は Apple Vision だけ、combined は Apple Vision に YuNet の確実な検出を加える (この 2 つは macOS のみ)
+    #[arg(long, value_enum, default_value_t = DetectorKind::default(), help_heading = "顔検出")]
+    detector: DetectorKind,
 
-    /// 検出時の縮小幅(px)。小さい顔を拾うなら 1920 など、0 で縮小なし
-    #[arg(long, default_value_t = 1280, help_heading = "顔検出")]
-    detect_width: u32,
+    /// YuNet の検出スコアのしきい値 0〜1。下げると取りこぼしが減り誤検出が増える [既定: combined では 0.8、yunet では 0.6]
+    #[arg(long, help_heading = "顔検出")]
+    threshold: Option<f32>,
+
+    /// YuNet の検出時の縮小幅(px)。小さい顔を拾うなら 1920 など、0 で縮小なし [既定: combined では 960、yunet では 1280]
+    #[arg(long, help_heading = "顔検出")]
+    detect_width: Option<u32>,
 
     /// 前後何フレームの検出結果を補完に使うか。ちらつき防止
     #[arg(long, default_value_t = 5, help_heading = "顔検出")]
@@ -71,11 +75,15 @@ struct Args {
     #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..), help_heading = "顔検出")]
     detect_every: u32,
 
-    /// 顔検出の推論に使うスレッド数
+    /// YuNet の検出で、顔の形(縦横比と目の間隔)による誤検出の除外をしない
+    #[arg(long, help_heading = "顔検出")]
+    no_shape_check: bool,
+
+    /// YuNet の推論に使うスレッド数
     #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u32).range(1..), help_heading = "顔検出")]
     threads: u32,
 
-    /// 顔検出の推論を行う場所。coreml は macOS のみ
+    /// YuNet の推論を行う場所。coreml は macOS のみ
     #[arg(long, value_enum, default_value = "cpu", help_heading = "顔検出")]
     accel: Accel,
 
@@ -135,8 +143,12 @@ fn main() -> ExitCode {
             output.display()
         ));
     }
-    if args.threshold.is_nan() || args.threshold <= 0.0 || args.threshold >= 1.0 {
+    let threshold = args.threshold.unwrap_or(args.detector.default_threshold());
+    if threshold.is_nan() || threshold <= 0.0 || threshold >= 1.0 {
         return usage_error("--threshold は 0 より大きく 1 より小さい値にしてください");
+    }
+    if cfg!(not(target_os = "macos")) && args.detector != DetectorKind::Yunet {
+        return usage_error("--detector combined / vision は macOS でのみ使えます");
     }
     if args.strength.is_nan() || args.strength <= 0.0 {
         return usage_error("--strength は正の値にしてください");
@@ -153,10 +165,12 @@ fn main() -> ExitCode {
             shape: args.shape,
         },
         detector: DetectorOptions {
-            score_threshold: args.threshold,
-            detect_width: args.detect_width,
+            kind: args.detector,
+            score_threshold: threshold,
+            detect_width: args.detect_width.unwrap_or(args.detector.default_detect_width()),
             threads: args.threads as usize,
             accel: args.accel,
+            shape_check: !args.no_shape_check,
         },
         hold_frames: args.hold,
         detect_every: args.detect_every as usize,
