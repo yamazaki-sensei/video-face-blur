@@ -2,7 +2,9 @@
 
 pub mod blur;
 pub mod detector;
+pub mod mediapipe;
 pub mod pipeline;
+pub mod regions;
 pub mod video_io;
 #[cfg(target_os = "macos")]
 pub mod vision;

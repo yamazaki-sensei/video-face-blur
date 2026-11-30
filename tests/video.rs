@@ -299,6 +299,24 @@ fn videotoolbox_bitrate_is_capped_at_source() {
     );
 }
 
+#[test]
+fn mediapipe_detector() {
+    use face_blur::detector::DetectorKind;
+    if !has_ffmpeg() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out.mp4");
+    let mut opts = fast();
+    opts.detector.kind = DetectorKind::Mediapipe;
+    opts.detector.score_threshold = DetectorKind::Mediapipe.default_threshold();
+    let stats = run(sample_1080p(), &out, &opts);
+    assert_eq!(stats.frames, 60);
+    let streams = streams(&out);
+    let video = streams.iter().find(|s| s["codec_type"] == "video").unwrap();
+    assert_eq!(video["nb_read_frames"], "60");
+}
+
 // ---- CLI --------------------------------------------------------------------
 
 fn cli(args: &[&str]) -> std::process::Output {

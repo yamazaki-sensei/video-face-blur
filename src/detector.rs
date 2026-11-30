@@ -1,5 +1,5 @@
-//! 顔検出。YuNet (OpenCV Zoo) を ONNX Runtime で推論するほか、macOS では Apple Vision も使える
-//! ([`crate::vision`])。
+//! 顔検出。YuNet (OpenCV Zoo) を ONNX Runtime で推論するほか、MediaPipe の BlazeFace ([`crate::mediapipe`])、
+//! macOS では Apple Vision ([`crate::vision`]) も使える。
 //!
 //! YuNet の前処理・後処理は OpenCV の `FaceDetectorYN` (modules/objdetect/src/face_detect.cpp) と同じ:
 //! BGR の float32 (正規化なし) を 32 の倍数までゼロで埋めて入力し、
@@ -10,6 +10,8 @@ use fast_image_resize::images::{Image, ImageRef};
 use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
 use ort::session::Session;
 use ort::value::TensorRef;
+
+use crate::mediapipe::MediaPipe;
 
 /// 入力サイズを可変にした YuNet (tools/make_dynamic_model.py で作成)
 const MODEL: &[u8] = include_bytes!("../models/face_detection_yunet_2023mar_dynamic.onnx");
@@ -38,7 +40,7 @@ pub struct FaceBox {
     pub h: f32,
     pub score: f32,
     /// 右目・左目・鼻先・右口角・左口角 (画像上の左から見た向きではなく本人から見た左右)。
-    /// Vision の検出では特徴点を求めないので 0 のまま
+    /// Vision と MediaPipe の検出では使わないので 0 のまま
     pub landmarks: [[f32; 2]; 5],
     /// どの検出器で見つけたか
     pub source: Source,
@@ -49,6 +51,7 @@ pub enum Source {
     #[default]
     YuNet,
     Vision,
+    MediaPipe,
 }
 
 impl Source {
@@ -56,6 +59,7 @@ impl Source {
         match self {
             Source::YuNet => "yunet",
             Source::Vision => "vision",
+            Source::MediaPipe => "mediapipe",
         }
     }
 }
@@ -87,6 +91,8 @@ pub enum DetectorKind {
     Combined,
     /// YuNet だけを使う
     Yunet,
+    /// MediaPipe の BlazeFace (full-range) だけを使う
+    Mediapipe,
 }
 
 impl Default for DetectorKind {
@@ -101,12 +107,14 @@ impl Default for DetectorKind {
 }
 
 impl DetectorKind {
-    /// YuNet の検出スコアのしきい値の既定値。
-    /// combined では Vision が見逃した顔を補うだけなので、誤検出の少ない高スコアの検出だけを使う
+    /// 検出スコアのしきい値の既定値 (YuNet と MediaPipe で使う)。
+    /// combined では Vision が見逃した顔を補うだけなので、誤検出の少ない高スコアの検出だけを使う。
+    /// mediapipe は MediaPipe の minDetectionConfidence の既定値
     pub fn default_threshold(self) -> f32 {
         match self {
             DetectorKind::Combined => 0.8,
             DetectorKind::Vision | DetectorKind::Yunet => 0.6,
+            DetectorKind::Mediapipe => 0.5,
         }
     }
 
@@ -116,7 +124,7 @@ impl DetectorKind {
     pub fn default_detect_width(self) -> u32 {
         match self {
             DetectorKind::Combined => 960,
-            DetectorKind::Vision | DetectorKind::Yunet => 1280,
+            DetectorKind::Vision | DetectorKind::Yunet | DetectorKind::Mediapipe => 1280,
         }
     }
 }
@@ -170,11 +178,13 @@ pub fn create_detector(frame_w: u32, frame_h: u32, opts: &DetectorOptions) -> Re
             )),
             DetectorKind::Vision => Box::new(Vision::new(frame_w, frame_h)?),
             DetectorKind::Yunet => Box::new(YuNet::new(frame_w, frame_h, opts)?),
+            DetectorKind::Mediapipe => Box::new(MediaPipe::new(frame_w, frame_h, opts)?),
         })
     }
     #[cfg(not(target_os = "macos"))]
     match opts.kind {
         DetectorKind::Yunet => Ok(Box::new(YuNet::new(frame_w, frame_h, opts)?)),
+        DetectorKind::Mediapipe => Ok(Box::new(MediaPipe::new(frame_w, frame_h, opts)?)),
         DetectorKind::Combined | DetectorKind::Vision => {
             anyhow::bail!("--detector combined / vision は macOS でのみ使えます (--detector yunet を指定してください)")
         }
@@ -220,7 +230,7 @@ pub struct YuNet {
 }
 
 /// ONNX Runtime の環境はプロセスに 1 つしか作れないので共有する
-fn environment() -> Result<&'static ort::environment::Environment> {
+pub(crate) fn environment() -> Result<&'static ort::environment::Environment> {
     static ENV: std::sync::OnceLock<std::result::Result<ort::environment::Environment, String>> =
         std::sync::OnceLock::new();
     ENV.get_or_init(|| ort::init().with_name("face-blur").build().map_err(|e| e.to_string()))
@@ -228,7 +238,7 @@ fn environment() -> Result<&'static ort::environment::Environment> {
         .map_err(|e| anyhow!("ONNX Runtime を初期化できません: {e}"))
 }
 
-fn session_error<T>(e: ort::Error<T>) -> anyhow::Error {
+pub(crate) fn session_error<T>(e: ort::Error<T>) -> anyhow::Error {
     anyhow!("{e}")
 }
 
@@ -303,7 +313,9 @@ impl YuNet {
 }
 
 #[cfg(target_os = "macos")]
-fn with_coreml(builder: ort::session::builder::SessionBuilder) -> Result<ort::session::builder::SessionBuilder> {
+pub(crate) fn with_coreml(
+    builder: ort::session::builder::SessionBuilder,
+) -> Result<ort::session::builder::SessionBuilder> {
     use ort::ep::coreml::{ComputeUnits, ModelFormat};
     builder
         .with_execution_providers([ort::ep::CoreML::default()
@@ -317,7 +329,9 @@ fn with_coreml(builder: ort::session::builder::SessionBuilder) -> Result<ort::se
 }
 
 #[cfg(not(target_os = "macos"))]
-fn with_coreml(_builder: ort::session::builder::SessionBuilder) -> Result<ort::session::builder::SessionBuilder> {
+pub(crate) fn with_coreml(
+    _builder: ort::session::builder::SessionBuilder,
+) -> Result<ort::session::builder::SessionBuilder> {
     anyhow::bail!("--accel coreml は macOS でのみ使えます")
 }
 
