@@ -81,19 +81,19 @@ impl<T: Detect + ?Sized> Detect for Box<T> {
 /// 使う顔検出器
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum DetectorKind {
-    /// Apple Vision の検出に、YuNet のスコアが高い検出を加える (macOS のみ)
-    Combined,
     /// Apple Vision だけを使う (macOS のみ)
     Vision,
+    /// Apple Vision の検出に、YuNet のスコアが高い検出を加える (macOS のみ)
+    Combined,
     /// YuNet だけを使う
     Yunet,
 }
 
 impl Default for DetectorKind {
-    /// macOS では combined、それ以外では yunet
+    /// macOS では vision、それ以外では yunet
     fn default() -> Self {
         if cfg!(target_os = "macos") {
-            DetectorKind::Combined
+            DetectorKind::Vision
         } else {
             DetectorKind::Yunet
         }

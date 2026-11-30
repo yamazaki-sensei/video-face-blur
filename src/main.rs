@@ -55,7 +55,7 @@ struct Args {
     #[arg(long, value_enum, default_value = "ellipse", help_heading = "ぼかし")]
     shape: Shape,
 
-    /// 顔検出器。combined は Apple Vision に YuNet の確実な検出を加える (macOS のみ)
+    /// 顔検出器。vision は Apple Vision だけ、combined は Apple Vision に YuNet の確実な検出を加える (この 2 つは macOS のみ)
     #[arg(long, value_enum, default_value_t = DetectorKind::default(), help_heading = "顔検出")]
     detector: DetectorKind,
 
