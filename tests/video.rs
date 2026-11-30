@@ -97,6 +97,69 @@ fn probe_1080p30() {
     assert_eq!(info.fps, Rate::new(30, 1));
     assert_eq!(info.frame_count, Some(60));
     assert_eq!(info.audio_codec.as_deref(), Some("aac"));
+    assert!(info.bit_rate.is_some_and(|b| b > 0));
+}
+
+/// ノイズの多い映像を低ビットレート (約 500kbps) で圧縮した 10 秒の動画。
+/// CRF 18 でそのまま再エンコードすると元より大きくなる。
+fn low_bitrate_sample() -> &'static Path {
+    static SAMPLE: OnceLock<(tempfile::TempDir, PathBuf)> = OnceLock::new();
+    &SAMPLE
+        .get_or_init(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("low.mp4");
+            assert!(ffmpeg(&[
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=640x360:rate=30:duration=10,noise=alls=30:allf=t",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-b:v",
+                "500k",
+                "-maxrate",
+                "500k",
+                "-bufsize",
+                "1M",
+                "-pix_fmt",
+                "yuv420p",
+                path.to_str().unwrap(),
+            ]));
+            (dir, path)
+        })
+        .1
+}
+
+fn video_bit_rate(path: &Path) -> u64 {
+    probe(path).unwrap().bit_rate.unwrap()
+}
+
+#[test]
+fn output_bitrate_is_capped_at_source() {
+    if !has_ffmpeg() {
+        return;
+    }
+    let src = low_bitrate_sample();
+    let src_rate = video_bit_rate(src);
+    let dir = tempfile::tempdir().unwrap();
+
+    let capped = dir.path().join("capped.mp4");
+    run(src, &capped, &fast());
+    let capped_rate = video_bit_rate(&capped);
+    // VBV はバッファの初期残量ぶん上限を少し超えることがあるので、多少の誤差は許す
+    assert!(
+        capped_rate as f64 <= src_rate as f64 * 1.1,
+        "出力 {capped_rate} bps が元 {src_rate} bps を超えています"
+    );
+
+    // 上限なしでは元より大きくなる(このテストが意味を持つことの確認)
+    let uncapped = dir.path().join("uncapped.mp4");
+    let mut opts = fast();
+    opts.encode.cap_bitrate = false;
+    run(src, &uncapped, &opts);
+    assert!(video_bit_rate(&uncapped) > src_rate);
 }
 
 #[test]
@@ -213,6 +276,27 @@ fn videotoolbox_encoder_and_coreml() {
     assert_eq!(video["codec_name"], "h264");
     assert_eq!(video["pix_fmt"], "yuv420p");
     assert_eq!(video["nb_read_frames"], "60");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn videotoolbox_bitrate_is_capped_at_source() {
+    use face_blur::video_io::Encoder;
+    if !has_ffmpeg() {
+        return;
+    }
+    let src = low_bitrate_sample();
+    let src_rate = video_bit_rate(src);
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out.mp4");
+    let mut opts = fast();
+    opts.encode.encoder = Encoder::Videotoolbox;
+    run(src, &out, &opts);
+    let out_rate = video_bit_rate(&out);
+    assert!(
+        out_rate as f64 <= src_rate as f64 * 1.1,
+        "出力 {out_rate} bps が元 {src_rate} bps を超えています"
+    );
 }
 
 // ---- CLI --------------------------------------------------------------------

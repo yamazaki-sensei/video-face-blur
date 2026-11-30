@@ -97,6 +97,8 @@ pub struct VideoInfo {
     pub frame_count: Option<u64>,
     pub audio_codec: Option<String>,
     pub duration: Option<f64>,
+    /// 映像のビットレート (bps)。映像ストリームにない場合はファイル全体の値で代用する
+    pub bit_rate: Option<u64>,
 }
 
 impl VideoInfo {
@@ -187,11 +189,20 @@ pub fn probe(path: &Path) -> Result<VideoInfo> {
         frame_count = Some((d * fps.as_f64()).round() as u64);
     }
 
+    // MKV などは映像ストリームに bit_rate がないので、ファイル全体の値(音声込み)で代用する
+    let bit_rate = [Some(video), data.get("format")]
+        .into_iter()
+        .flatten()
+        .find_map(|src| src.get("bit_rate").and_then(as_number))
+        .filter(|&b| b > 0.0)
+        .map(|b| b as u64);
+
     Ok(VideoInfo {
         width,
         height,
         fps,
         frame_count,
+        bit_rate,
         audio_codec: audio
             .and_then(|a| a.get("codec_name"))
             .and_then(Value::as_str)
@@ -292,6 +303,8 @@ pub struct EncodeOptions {
     pub encoder: Encoder,
     pub crf: u8,
     pub preset: String,
+    /// 出力のビットレートを元動画のビットレート以下に抑える
+    pub cap_bitrate: bool,
 }
 
 impl Default for EncodeOptions {
@@ -300,6 +313,7 @@ impl Default for EncodeOptions {
             encoder: Encoder::X264,
             crf: 18,
             preset: "medium".into(),
+            cap_bitrate: true,
         }
     }
 }
@@ -325,6 +339,10 @@ impl VideoWriter {
         let duration = info.duration.map(|d| format!("{d:.6}"));
         let quality = videotoolbox_quality(enc.crf).to_string();
         let crf = enc.crf.to_string();
+        // CRF / 品質指定のまま、ピークを元動画のビットレートで頭打ちにする。
+        // 元より高いビットレートで再エンコードしても、すでに失われた画質は戻らないため。
+        // VBV バッファは 1 秒分。大きくすると短い動画で上限を超えやすくなる
+        let max_rate_arg = info.bit_rate.filter(|_| enc.cap_bitrate).map(|b| b.to_string());
 
         args.extend(
             [
@@ -365,10 +383,16 @@ impl VideoWriter {
                 args.push(enc.preset.as_ref());
                 args.push("-crf".as_ref());
                 args.push(crf.as_ref());
+                if let Some(rate) = &max_rate_arg {
+                    args.extend(["-maxrate", rate.as_str(), "-bufsize", rate.as_str()].map(OsStr::new));
+                }
             }
             Encoder::Videotoolbox => {
                 args.extend(["-c:v", "h264_videotoolbox", "-q:v"].map(OsStr::new));
                 args.push(quality.as_ref());
+                if let Some(rate) = &max_rate_arg {
+                    args.extend(["-maxrate", rate.as_str()].map(OsStr::new));
+                }
             }
         }
         args.extend(["-pix_fmt", "yuv420p", "-profile:v", "high", "-movflags", "+faststart"].map(OsStr::new));

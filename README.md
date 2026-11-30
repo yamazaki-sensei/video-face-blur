@@ -63,6 +63,7 @@ face-blur input.mp4 --encoder videotoolbox --detect-every 2
 | `--encoder` | `x264` | `x264`(ソフトウェア)または `videotoolbox`(macOS のハードウェアエンコーダ。CPU をほとんど使わない) |
 | `--crf` | `18` | 画質(x264 CRF)。小さいほど高画質・大きいファイル。`videotoolbox` ではおおよその品質に換算 |
 | `--preset` | `medium` | x264 のプリセット。`veryfast` などで速くなる |
+| `--no-bitrate-cap` | | 出力のビットレートを元動画以下に抑えない(既定では元動画のビットレートを上限にして、ファイルが元より大きくならないようにする) |
 | `--no-audio` | | 音声を含めない |
 | `--no-hw-decode` | | デコードにハードウェア (VideoToolbox) を使わない |
 | `-q, --quiet` | | 進捗を表示しない |
@@ -73,7 +74,7 @@ face-blur input.mp4 --encoder videotoolbox --detect-every 2
 2. `ffmpeg` で 1 フレームずつ BGR 画像にデコード(回転は適用済み)
 3. YuNet で顔を検出(既定では幅 1280px に縮小して推論し、座標を元の解像度に戻す)
 4. 前後 `--hold` フレームで見つかった顔もまとめてぼかす。横を向いた瞬間などに検出が途切れても顔が一瞬見えてしまうのを防ぐ
-5. `ffmpeg` (libx264 / VideoToolbox) で H.264 にエンコードし、元の音声を多重化
+5. `ffmpeg` (libx264 / VideoToolbox) で H.264 にエンコードし、元の音声を多重化。ビットレートは元動画の値を上限にする
 
 デコード・検出とぼかし・エンコードは別スレッドで動き、フレームのバッファは使い回します。
 

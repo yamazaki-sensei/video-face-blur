@@ -426,6 +426,7 @@ mod tests {
             frame_count: Some(n as u64),
             audio_codec: None,
             duration: None,
+            bit_rate: None,
         };
         let written = Arc::new(Mutex::new(Vec::new()));
         let mut det = FakeDetector {
