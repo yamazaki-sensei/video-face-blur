@@ -4,6 +4,7 @@ version = "0.2.0"
 edition = "2024"
 rust-version = "1.92"
 description = "動画内の人の顔を自動検出してぼかしを入れる CLI ツール"
+license = "MIT"
 
 [[bin]]
 name = "face-blur"

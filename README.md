@@ -106,4 +106,6 @@ cargo test
 
 ## ライセンス
 
+[MIT License](LICENSE)
+
 同梱の顔検出モデル `face_detection_yunet_2023mar.onnx` は [OpenCV Zoo](https://github.com/opencv/opencv_zoo) のもので、MIT ライセンスです。
