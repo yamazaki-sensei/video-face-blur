@@ -261,9 +261,101 @@ impl Detect for Combined {
     }
 }
 
+/// Apple Vision と YuNet の両方が見つけた顔だけを使う。
+///
+/// どちらか一方だけの誤検出 (Vision ではピンクのダウンジャケットの袖、YuNet ではハンドル中央のエンブレムなど) を除ける。
+/// 代わりに、どちらか一方しか見つけられない顔 (Vision が見逃す画面の端の顔、YuNet のスコアが低い横顔や小さい顔) も
+/// ぼかさなくなる。2 つは Combined と同じく別のスレッドで同時に動かす。
+pub struct Both {
+    vision: Vision,
+    yunet: YuNet,
+}
+
+impl Both {
+    pub fn new(vision: Vision, yunet: YuNet) -> Self {
+        Self { vision, yunet }
+    }
+}
+
+impl Detect for Both {
+    fn detect(&mut self, frame: Frame<'_>) -> Result<Vec<FaceBox>> {
+        let Self { vision, yunet } = self;
+        std::thread::scope(|s| {
+            let yunet = s.spawn(|| yunet.detect(frame));
+            let vision = vision.detect(frame)?;
+            let yunet = yunet
+                .join()
+                .map_err(|_| anyhow!("顔検出のスレッドが異常終了しました"))??;
+            Ok(agreed(&vision, &yunet))
+        })
+    }
+}
+
+/// 一方の矩形の中心が、もう一方の矩形の中にあるか
+fn same_face(a: &FaceBox, b: &FaceBox) -> bool {
+    let center_in = |a: &FaceBox, b: &FaceBox| {
+        let (cx, cy) = (a.x + a.w / 2.0, a.y + a.h / 2.0);
+        b.x <= cx && cx <= b.x + b.w && b.y <= cy && cy <= b.y + b.h
+    };
+    center_in(a, b) || center_in(b, a)
+}
+
+/// Vision の検出のうち、YuNet も同じ顔を見つけたものを返す。
+/// 矩形は両方を囲む大きさにする (ぼかしが顔からはみ出さないように)。スコアは Vision のもの。
+fn agreed(vision: &[FaceBox], yunet: &[FaceBox]) -> Vec<FaceBox> {
+    vision
+        .iter()
+        .filter_map(|v| {
+            let mut out = *v;
+            let mut found = false;
+            for y in yunet.iter().filter(|y| same_face(v, y)) {
+                found = true;
+                let (x2, y2) = ((out.x + out.w).max(y.x + y.w), (out.y + out.h).max(y.y + y.h));
+                out.x = out.x.min(y.x);
+                out.y = out.y.min(y.y);
+                out.w = x2 - out.x;
+                out.h = y2 - out.y;
+            }
+            found.then_some(out)
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keeps_only_faces_found_by_both() {
+        let b = |x: f32, y: f32, w: f32, h: f32, source: Source| FaceBox {
+            x,
+            y,
+            w,
+            h,
+            score: 0.6,
+            source,
+            ..Default::default()
+        };
+        let vision = [
+            b(100.0, 100.0, 100.0, 100.0, Source::Vision),
+            // YuNet が見つけていない (ジャケットの袖など)
+            b(800.0, 500.0, 150.0, 150.0, Source::Vision),
+        ];
+        let yunet = [
+            b(90.0, 80.0, 100.0, 125.0, Source::YuNet),
+            // Vision が見つけていない (ハンドルのエンブレムなど)
+            b(1200.0, 600.0, 100.0, 100.0, Source::YuNet),
+        ];
+        let faces = agreed(&vision, &yunet);
+        assert_eq!(faces.len(), 1);
+        // 両方を囲む矩形。由来とスコアは Vision のもの
+        assert_eq!(
+            (faces[0].x, faces[0].y, faces[0].w, faces[0].h),
+            (90.0, 80.0, 110.0, 125.0)
+        );
+        assert_eq!(faces[0].source, Source::Vision);
+        assert!(agreed(&vision, &[]).is_empty());
+    }
 
     #[test]
     fn maps_normalized_box_to_frame() {

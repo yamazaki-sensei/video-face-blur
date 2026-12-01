@@ -51,6 +51,9 @@ face-blur input.mp4 --detector combined
 # 速さを優先する(誤検出は増える)
 face-blur input.mp4 --detector yunet
 
+# Vision と YuNet の両方が見つけた顔だけをぼかす(服などの誤検出が減るが、見逃しが増える)
+face-blur input.mp4 --detector both
+
 # MediaPipe (BlazeFace full-range) で検出する。macOS では --accel coreml で速くなる
 face-blur input.mp4 --detector mediapipe --accel coreml
 ```
@@ -65,9 +68,9 @@ face-blur input.mp4 --detector mediapipe --accel coreml
 | `--strength` | `1.0` | ぼかしの強さ。大きいほど強い |
 | `--padding` | `0.25` | 顔の矩形を広げる割合。髪や輪郭まで隠したいときは大きく |
 | `--shape` | `ellipse` | ぼかす領域の形(`ellipse` / `rect`) |
-| `--detector` | macOS: `vision`<br>その他: `yunet` | 顔検出器。`vision` は Apple Vision だけ。`combined` は Apple Vision に YuNet のスコアが高い検出を加える(取りこぼしが減るが遅くなる)。`yunet` は YuNet だけ(速いが誤検出が多い)。`mediapipe` は MediaPipe の BlazeFace (full-range) だけ。`vision` と `combined` は macOS のみ |
-| `--threshold` | `combined`: `0.8`<br>`yunet`: `0.6`<br>`mediapipe`: `0.5` | YuNet・MediaPipe の検出スコアのしきい値。下げると取りこぼしが減り、誤検出が増える。`vision` では使わない |
-| `--detect-width` | `combined`: `960`<br>`yunet`: `1280` | YuNet で検出するときに縮小する幅(px)。`0` で縮小しない。`vision` と `mediapipe` では使わない |
+| `--detector` | macOS: `vision`<br>その他: `yunet` | 顔検出器。`vision` は Apple Vision だけ。`combined` は Apple Vision に YuNet のスコアが高い検出を加える(取りこぼしが減るが遅くなる)。`both` は Apple Vision と YuNet の両方が見つけた顔だけを使う(誤検出が減るが見逃しが増える)。`yunet` は YuNet だけ(速いが誤検出が多い)。`mediapipe` は MediaPipe の BlazeFace (full-range) だけ。`vision`・`combined`・`both` は macOS のみ |
+| `--threshold` | `combined`: `0.8`<br>`both`・`yunet`: `0.6`<br>`mediapipe`: `0.5` | YuNet・MediaPipe の検出スコアのしきい値。下げると取りこぼしが減り、誤検出が増える。`vision` では使わない |
+| `--detect-width` | `combined`: `960`<br>`both`・`yunet`: `1280` | YuNet で検出するときに縮小する幅(px)。`0` で縮小しない。`vision` と `mediapipe` では使わない |
 | `--hold` | `5` | 前後何フレームの検出結果を使って補完するか(ちらつき防止) |
 | `--detect-every` | `1` | 何フレームに 1 回顔を検出するか。`2`〜`3` で CPU 使用量が減る(`--hold` は自動で N-1 以上になる) |
 | `--no-shape-check` | | YuNet の検出で、顔の形(縦横比と目の間隔)による誤検出の除外をしない |
@@ -93,6 +96,8 @@ face-blur input.mp4 --detector mediapipe --accel coreml
 
    `--detector combined` では、Vision と同時に YuNet も動かし、スコアが 0.8 以上の YuNet の検出を加えて
    Vision が見逃した顔を補う(YuNet は幅 960px に縮小して推論)。
+   `--detector both` では、Vision と YuNet(既定の設定)を同時に動かし、両方が見つけた顔だけをぼかす
+   (一方の矩形の中心がもう一方の矩形に入っていれば同じ顔とみなし、両方を囲む範囲をぼかす)。
    `--detector yunet` では YuNet だけを使う(既定では幅 1280px に縮小し、スコア 0.6 以上)。
    YuNet の検出のうち、正方形に近い矩形の中に目が狭く並んでいるもの(ハンドル中央のエンブレムなどに多い)は、
    スコアが 0.8 未満なら捨てる。フレームの端で切れている検出は縦横比が崩れるので対象外
@@ -122,6 +127,11 @@ Apple Vision を使う `vision` / `combined` は YuNet だけのときより 2 �
 運転中の頭部カメラの動画(16 分)で試したところ、顔のない 15 秒間(ハンドルが映っている)でぼかしが入ったフレームは
 YuNet だけでは 450 中 272、`vision` と `combined` では 0 でした。人が多く映る場面では、YuNet が見逃していたうつむいた顔なども拾えました。
 
+`--detector both` は、Vision だけで出ていた誤検出(ピンクのダウンジャケットの袖を顔とみなしたもの)を、
+1:46・4:48・5:07 の 3 か所とも消せました(ハンドルの 15 秒間も 0)。処理時間は `vision` とほぼ同じです(20 秒の動画で 20.3 秒)。
+代わりに、人が映る 1 分間では、`vision` ならぼかせていた顔のうち 4 か所(子ども 2 人を含む、それぞれ 1 秒以内)が
+ぼかされずに見えてしまいました。YuNet のスコアが 0.6 に届かない、うつむいた顔や小さい顔です。
+
 `--detector mediapipe` は、同じ Mac で別の 20 秒の動画を処理したときの処理時間が 19.5 秒(`--accel coreml` で 11.3 秒、
 さらに `--encoder videotoolbox --detect-every 2` で 5.0 秒)でした。同じ動画で `yunet` は 11.6 秒、`vision` は 20.5 秒です。
 同じ頭部カメラの動画では、上のハンドルの 15 秒間でぼかしが入ったフレームが 450 中 68、
@@ -135,6 +145,7 @@ BlazeFace は主にスマホのカメラで近くの人を撮る用途向けの�
 逆に、ハンドルの中央や手など、顔でないものを短い間だけ誤って検出することもあります。
 `--detector yunet` では誤検出が多くなります。顔の形による除外である程度は減らしますが、
 誤検出が多い動画では `--threshold 0.65` などで厳しくできます(横顔や遠くの小さい顔は取りこぼしやすくなります)。
+`--detector both` は誤検出が減る代わりに、うつむいた顔や小さい顔を見逃しやすくなります。公開前の確認は特に念入りに行ってください。
 `--detector mediapipe` は、遠くの小さい顔の取りこぼしと、顔でないものの誤検出がどちらも多めです(上の性能の目安を参照)。
 Apple Vision の検出結果は macOS のバージョンによって変わることがあります。
 公開前には必ず出力を目視で確認してください。

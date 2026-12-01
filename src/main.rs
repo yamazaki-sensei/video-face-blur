@@ -55,16 +55,17 @@ struct Args {
     #[arg(long, value_enum, default_value = "ellipse", help_heading = "ぼかし")]
     shape: Shape,
 
-    /// 顔検出器。vision は Apple Vision だけ、combined は Apple Vision に YuNet の確実な検出を加える (この 2 つは macOS のみ)。
+    /// 顔検出器。vision は Apple Vision だけ、combined は Apple Vision に YuNet の確実な検出を加える、
+    /// both は Apple Vision と YuNet の両方が見つけた顔だけを使う (この 3 つは macOS のみ)。
     /// mediapipe は MediaPipe の BlazeFace (full-range)
     #[arg(long, value_enum, default_value_t = DetectorKind::default(), help_heading = "顔検出")]
     detector: DetectorKind,
 
-    /// YuNet・MediaPipe の検出スコアのしきい値 0〜1。下げると取りこぼしが減り誤検出が増える [既定: combined では 0.8、yunet では 0.6、mediapipe では 0.5]
+    /// YuNet・MediaPipe の検出スコアのしきい値 0〜1。下げると取りこぼしが減り誤検出が増える [既定: combined では 0.8、both と yunet では 0.6、mediapipe では 0.5]
     #[arg(long, help_heading = "顔検出")]
     threshold: Option<f32>,
 
-    /// YuNet の検出時の縮小幅(px)。小さい顔を拾うなら 1920 など、0 で縮小なし [既定: combined では 960、yunet では 1280]
+    /// YuNet の検出時の縮小幅(px)。小さい顔を拾うなら 1920 など、0 で縮小なし [既定: combined では 960、both と yunet では 1280]
     #[arg(long, help_heading = "顔検出")]
     detect_width: Option<u32>,
 
@@ -148,8 +149,13 @@ fn main() -> ExitCode {
     if threshold.is_nan() || threshold <= 0.0 || threshold >= 1.0 {
         return usage_error("--threshold は 0 より大きく 1 より小さい値にしてください");
     }
-    if cfg!(not(target_os = "macos")) && matches!(args.detector, DetectorKind::Vision | DetectorKind::Combined) {
-        return usage_error("--detector combined / vision は macOS でのみ使えます");
+    if cfg!(not(target_os = "macos"))
+        && matches!(
+            args.detector,
+            DetectorKind::Vision | DetectorKind::Combined | DetectorKind::Both
+        )
+    {
+        return usage_error("--detector combined / vision / both は macOS でのみ使えます");
     }
     if args.strength.is_nan() || args.strength <= 0.0 {
         return usage_error("--strength は正の値にしてください");

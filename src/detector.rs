@@ -89,6 +89,8 @@ pub enum DetectorKind {
     Vision,
     /// Apple Vision の検出に、YuNet のスコアが高い検出を加える (macOS のみ)
     Combined,
+    /// Apple Vision と YuNet の両方が見つけた顔だけを使う (macOS のみ)
+    Both,
     /// YuNet だけを使う
     Yunet,
     /// MediaPipe の BlazeFace (full-range) だけを使う
@@ -113,7 +115,7 @@ impl DetectorKind {
     pub fn default_threshold(self) -> f32 {
         match self {
             DetectorKind::Combined => 0.8,
-            DetectorKind::Vision | DetectorKind::Yunet => 0.6,
+            DetectorKind::Vision | DetectorKind::Both | DetectorKind::Yunet => 0.6,
             DetectorKind::Mediapipe => 0.5,
         }
     }
@@ -124,7 +126,7 @@ impl DetectorKind {
     pub fn default_detect_width(self) -> u32 {
         match self {
             DetectorKind::Combined => 960,
-            DetectorKind::Vision | DetectorKind::Yunet | DetectorKind::Mediapipe => 1280,
+            DetectorKind::Vision | DetectorKind::Both | DetectorKind::Yunet | DetectorKind::Mediapipe => 1280,
         }
     }
 }
@@ -170,9 +172,13 @@ impl Default for DetectorOptions {
 pub fn create_detector(frame_w: u32, frame_h: u32, opts: &DetectorOptions) -> Result<Box<dyn Detect>> {
     #[cfg(target_os = "macos")]
     {
-        use crate::vision::{Combined, Vision};
+        use crate::vision::{Both, Combined, Vision};
         Ok(match opts.kind {
             DetectorKind::Combined => Box::new(Combined::new(
+                Vision::new(frame_w, frame_h)?,
+                YuNet::new(frame_w, frame_h, opts)?,
+            )),
+            DetectorKind::Both => Box::new(Both::new(
                 Vision::new(frame_w, frame_h)?,
                 YuNet::new(frame_w, frame_h, opts)?,
             )),
@@ -185,8 +191,10 @@ pub fn create_detector(frame_w: u32, frame_h: u32, opts: &DetectorOptions) -> Re
     match opts.kind {
         DetectorKind::Yunet => Ok(Box::new(YuNet::new(frame_w, frame_h, opts)?)),
         DetectorKind::Mediapipe => Ok(Box::new(MediaPipe::new(frame_w, frame_h, opts)?)),
-        DetectorKind::Combined | DetectorKind::Vision => {
-            anyhow::bail!("--detector combined / vision は macOS でのみ使えます (--detector yunet を指定してください)")
+        DetectorKind::Combined | DetectorKind::Vision | DetectorKind::Both => {
+            anyhow::bail!(
+                "--detector combined / vision / both は macOS でのみ使えます (--detector yunet を指定してください)"
+            )
         }
     }
 }
