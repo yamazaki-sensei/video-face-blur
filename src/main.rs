@@ -9,6 +9,7 @@ use clap::Parser;
 
 use face_blur::blur::{BlurOptions, Mode, Shape};
 use face_blur::detector::{Accel, DetectorKind, DetectorOptions};
+use face_blur::interval::TimeRange;
 use face_blur::pipeline::{Interrupted, Options, console_progress, process_video};
 use face_blur::video_io::{EncodeOptions, Encoder, FfmpegNotFound};
 
@@ -68,6 +69,11 @@ struct Args {
     /// YuNet の検出時の縮小幅(px)。小さい顔を拾うなら 1920 など、0 で縮小なし [既定: combined では 960、both と yunet では 1280]
     #[arg(long, help_heading = "顔検出")]
     detect_width: Option<u32>,
+
+    /// この区間では顔を検出してもぼかさない。1:46-1:50 や 90-95.5 のように指定し、4:48- なら最後まで。
+    /// 何回でも指定できる
+    #[arg(long, value_name = "START-END", allow_hyphen_values = true, help_heading = "顔検出")]
+    ignore: Vec<TimeRange>,
 
     /// 前後何フレームの検出結果を補完に使うか。ちらつき防止
     #[arg(long, default_value_t = 5, help_heading = "顔検出")]
@@ -132,6 +138,24 @@ fn usage_error(msg: impl std::fmt::Display) -> ExitCode {
     ExitCode::from(2)
 }
 
+/// ぼかしたフレームの区間を、--ignore にそのまま渡せる時刻の形で表示する
+fn print_blurred(blurred: &[std::ops::Range<u64>], fps: f64) {
+    if blurred.is_empty() {
+        eprintln!("ぼかした区間: なし");
+        return;
+    }
+    eprintln!("ぼかした区間 ({} か所):", blurred.len());
+    for frames in blurred {
+        let range = TimeRange::from_frames(frames, fps).to_string();
+        eprintln!(
+            "  {range:<22} フレーム {}〜{} ({} フレーム)",
+            frames.start,
+            frames.end - 1,
+            frames.end - frames.start
+        );
+    }
+}
+
 fn main() -> ExitCode {
     let args = Args::parse();
     let output = args.output.clone().unwrap_or_else(|| default_output(&args.input));
@@ -190,6 +214,7 @@ fn main() -> ExitCode {
         keep_audio: !args.no_audio,
         hw_decode: !args.no_hw_decode,
         detections_log: args.dump_detections.clone(),
+        ignore: args.ignore.clone(),
     };
 
     if let Some(parent) = output.parent().filter(|p| !p.as_os_str().is_empty())
@@ -203,6 +228,11 @@ fn main() -> ExitCode {
     {
         let cancel = cancel.clone();
         let _ = ctrlc::set_handler(move || cancel.store(true, Ordering::Relaxed));
+    }
+
+    if !args.quiet && !args.ignore.is_empty() {
+        let ranges: Vec<String> = args.ignore.iter().map(|r| r.to_string()).collect();
+        eprintln!("ぼかさない区間: {}", ranges.join(", "));
     }
 
     let mut progress = console_progress();
@@ -221,6 +251,7 @@ fn main() -> ExitCode {
                     stats.frames_with_faces,
                     stats.elapsed
                 );
+                print_blurred(&stats.blurred, info.fps.as_f64());
             }
             ExitCode::SUCCESS
         }

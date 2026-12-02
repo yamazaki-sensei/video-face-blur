@@ -7,6 +7,7 @@ use std::collections::VecDeque;
 use std::fs::File;
 use std::io::BufWriter;
 use std::io::Write;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
@@ -16,6 +17,7 @@ use anyhow::{Result, anyhow, bail};
 
 use crate::blur::{BlurOptions, Blurrer};
 use crate::detector::{Detect, DetectorOptions, FaceBox, Frame, Source, create_detector};
+use crate::interval::TimeRange;
 use crate::video_io::{EncodeOptions, FrameReader, FrameSink, FrameSource, VideoInfo, VideoWriter, probe};
 
 #[derive(Debug, Clone)]
@@ -31,6 +33,8 @@ pub struct Options {
     pub hw_decode: bool,
     /// 検出結果 (矩形・スコア・特徴点) を JSON Lines で書き出す先
     pub detections_log: Option<PathBuf>,
+    /// 顔を検出してもぼかさない区間
+    pub ignore: Vec<TimeRange>,
 }
 
 impl Default for Options {
@@ -44,6 +48,7 @@ impl Default for Options {
             keep_audio: true,
             hw_decode: true,
             detections_log: None,
+            ignore: Vec::new(),
         }
     }
 }
@@ -53,6 +58,8 @@ pub struct Stats {
     pub info: VideoInfo,
     pub frames: u64,
     pub frames_with_faces: u64,
+    /// ぼかしたフレームの番号の範囲(連続するフレームはまとめる)
+    pub blurred: Vec<Range<u64>>,
     pub elapsed: f64,
 }
 
@@ -78,16 +85,18 @@ pub fn process_video(
         bail!("入力と出力に同じファイルは指定できません");
     }
     let info = probe(input)?;
+    let ignore: Vec<Range<u64>> = opts.ignore.iter().map(|r| r.to_frames(info.fps.as_f64())).collect();
     let inner = create_detector(info.width, info.height, &opts.detector)?;
     let mut detector: Box<dyn Detect> = match &opts.detections_log {
         Some(path) => {
             let file =
                 File::create(path).map_err(|e| anyhow!("検出結果の出力先を作れません: {}: {e}", path.display()))?;
+            let schedule = Schedule::new(opts.detect_every, ignore.clone());
             Box::new(LoggingDetector {
                 inner,
                 out: BufWriter::new(file),
-                every: opts.detect_every.max(1) as u64,
-                calls: 0,
+                next: schedule.next_detect(0),
+                schedule,
                 fps: info.fps.as_f64(),
             })
         }
@@ -107,23 +116,73 @@ pub fn process_video(
         detector.as_mut(),
         &mut |frame, boxes| blurrer.apply(frame, w, h, boxes),
         opts.hold_frames,
-        opts.detect_every,
+        &Schedule::new(opts.detect_every, ignore),
         progress,
         cancel,
     )?;
     Ok(Stats {
         info,
-        frames: counts.0,
-        frames_with_faces: counts.1,
+        frames: counts.frames,
+        frames_with_faces: counts.blurred.iter().map(|r| r.end - r.start).sum(),
+        blurred: counts.blurred,
         elapsed: started.elapsed().as_secs_f64(),
     })
 }
 
-/// 検出結果を前後 hold フレームに広げてぼかしをかける本体。(フレーム数, 顔をぼかしたフレーム数) を返す。
+/// どのフレームで顔を検出し、どのフレームをぼかさないか
+#[derive(Debug, Clone, Default)]
+pub struct Schedule {
+    /// 何フレームに 1 回顔を検出するか
+    pub every: usize,
+    /// 顔を検出せず、ぼかしもしないフレーム番号の範囲
+    pub ignore: Vec<Range<u64>>,
+}
+
+impl Schedule {
+    pub fn new(every: usize, ignore: Vec<Range<u64>>) -> Self {
+        Self {
+            every: every.max(1),
+            ignore,
+        }
+    }
+
+    pub fn ignored(&self, index: u64) -> bool {
+        self.ignore.iter().any(|r| r.contains(&index))
+    }
+
+    pub fn detects(&self, index: u64) -> bool {
+        index.is_multiple_of(self.every.max(1) as u64) && !self.ignored(index)
+    }
+
+    /// from 以降で最初に顔を検出するフレームの番号。最後まで無視するなら u64::MAX
+    pub fn next_detect(&self, from: u64) -> u64 {
+        let every = self.every.max(1) as u64;
+        let mut i = from.div_ceil(every) * every;
+        while let Some(r) = self.ignore.iter().find(|r| r.contains(&i)) {
+            if r.end == u64::MAX {
+                return u64::MAX;
+            }
+            i = r.end.div_ceil(every) * every;
+        }
+        i
+    }
+}
+
+/// run の結果
+#[derive(Debug, Clone, Default)]
+pub struct RunCounts {
+    pub frames: u64,
+    /// ぼかしたフレームの番号の範囲(連続するフレームはまとめる)
+    pub blurred: Vec<Range<u64>>,
+}
+
+/// 検出結果を前後 hold フレームに広げてぼかしをかける本体。
 ///
 /// 検出の取りこぼしによるちらつき(1〜数フレームだけ顔が見える)を防ぐため、
 /// 各フレームでは前後 hold フレームで検出された顔もまとめてぼかす。
 /// そのため hold フレーム分をバッファしてから書き出す。
+///
+/// schedule.ignore の区間では顔を検出せず、前後のフレームで見つかった顔もぼかさない(元のまま書き出す)。
 #[allow(clippy::too_many_arguments)]
 pub fn run<S: FrameSource + Send, W: FrameSink + Send>(
     info: &VideoInfo,
@@ -132,11 +191,11 @@ pub fn run<S: FrameSource + Send, W: FrameSink + Send>(
     detector: &mut dyn Detect,
     blur: &mut dyn FnMut(&mut [u8], &[FaceBox]),
     hold: usize,
-    detect_every: usize,
+    schedule: &Schedule,
     mut progress: Option<Progress<'_>>,
     cancel: &AtomicBool,
-) -> Result<(u64, u64)> {
-    let every = detect_every.max(1);
+) -> Result<RunCounts> {
+    let every = schedule.every.max(1);
     // 検出しないフレームも、前後の検出結果で必ず覆われるようにする
     let hold = hold.max(every - 1);
     let frame_bytes = info.frame_bytes();
@@ -154,11 +213,11 @@ pub fn run<S: FrameSource + Send, W: FrameSink + Send>(
         let reader = scope.spawn(move || read_loop(source, free_rx, full_tx));
         let writer = scope.spawn(move || write_loop(sink, out_rx, free_tx));
 
-        let result = (|| -> Result<(u64, u64)> {
+        let result = (|| -> Result<RunCounts> {
             let full_rx = full_rx;
             let out_tx = out_tx;
             let mut frames: u64 = 0;
-            let mut with_faces: u64 = 0;
+            let mut blurred: Vec<Range<u64>> = Vec::new();
             // (frame, 検出結果) を最大 hold+1 個保持し、検出結果は前後 hold フレーム分を参照する
             let mut pending: VecDeque<Vec<u8>> = VecDeque::new();
             let mut detections: VecDeque<Vec<FaceBox>> = VecDeque::new();
@@ -181,8 +240,11 @@ pub fn run<S: FrameSource + Send, W: FrameSink + Send>(
                         boxes.extend_from_slice(dets);
                     }
                 }
-                if !boxes.is_empty() {
-                    with_faces += 1;
+                if !boxes.is_empty() && !schedule.ignored(index) {
+                    match blurred.last_mut() {
+                        Some(r) if r.end == index => r.end += 1,
+                        _ => blurred.push(index..index + 1),
+                    }
                     blur(&mut frame, &boxes);
                 }
                 out_tx.send(frame).map_err(|_| anyhow!("書き出しが止まりました"))?;
@@ -199,7 +261,7 @@ pub fn run<S: FrameSource + Send, W: FrameSink + Send>(
                     return Err(Interrupted.into());
                 }
                 let frame = msg?;
-                let dets = if frames.is_multiple_of(every as u64) {
+                let dets = if schedule.detects(frames) {
                     detector.detect(Frame {
                         data: &frame,
                         width: info.width,
@@ -222,7 +284,7 @@ pub fn run<S: FrameSource + Send, W: FrameSink + Send>(
                 emit(&mut pending, &mut detections, &mut first_index, frames)?;
             }
             drop(emit);
-            Ok((frames, with_faces))
+            Ok(RunCounts { frames, blurred })
         })();
 
         // ここまでで full_rx / out_tx は閉じているので、両スレッドとも終わる
@@ -250,16 +312,17 @@ pub fn run<S: FrameSource + Send, W: FrameSink + Send>(
 struct LoggingDetector<D: Detect, O: Write> {
     inner: D,
     out: O,
-    every: u64,
-    calls: u64,
+    schedule: Schedule,
+    /// 次に detect が呼ばれるフレームの番号
+    next: u64,
     fps: f64,
 }
 
 impl<D: Detect, O: Write> Detect for LoggingDetector<D, O> {
     fn detect(&mut self, frame: Frame<'_>) -> Result<Vec<FaceBox>> {
         let faces = self.inner.detect(frame)?;
-        let index = self.calls * self.every;
-        self.calls += 1;
+        let index = self.next;
+        self.next = self.schedule.next_detect(index + 1);
         if !faces.is_empty() {
             let round = |v: f32| (v * 10.0).round() / 10.0;
             let faces: Vec<_> = faces
@@ -348,6 +411,7 @@ pub fn console_progress() -> impl FnMut(u64, Option<u64>) {
 }
 
 #[cfg(test)]
+#[allow(clippy::single_range_in_vec_init)]
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
     use std::sync::{Arc, Mutex};
@@ -420,10 +484,15 @@ mod tests {
         written: Vec<u8>,
         blurred_at: BTreeMap<u8, usize>,
         frames_with_faces: u64,
+        blurred: Vec<Range<u64>>,
         detected: Vec<u8>,
     }
 
     fn fake_run(n: u8, detect_on: &[u8], hold: usize, every: usize) -> Outcome {
+        fake_run_ignoring(n, detect_on, hold, every, vec![])
+    }
+
+    fn fake_run_ignoring(n: u8, detect_on: &[u8], hold: usize, every: usize, ignore: Vec<Range<u64>>) -> Outcome {
         let info = VideoInfo {
             width: W,
             height: H,
@@ -439,7 +508,7 @@ mod tests {
             called: vec![],
         };
         let mut blurred_at = BTreeMap::new();
-        let (frames, with_faces) = run(
+        let counts = run(
             &info,
             FakeSource { next: 0, n },
             FakeSink(written.clone()),
@@ -448,17 +517,18 @@ mod tests {
                 blurred_at.insert(frame[0], boxes.len());
             },
             hold,
-            every,
+            &Schedule::new(every, ignore),
             None,
             &AtomicBool::new(false),
         )
         .unwrap();
-        assert_eq!(frames, n as u64);
+        assert_eq!(counts.frames, n as u64);
         let written = written.lock().unwrap().clone();
         Outcome {
             written,
             blurred_at,
-            frames_with_faces: with_faces,
+            frames_with_faces: counts.blurred.iter().map(|r| r.end - r.start).sum(),
+            blurred: counts.blurred,
             detected: det.called,
         }
     }
@@ -499,6 +569,40 @@ mod tests {
             o.blurred_at.keys().copied().collect::<Vec<_>>(),
             (1..=11).collect::<Vec<u8>>()
         );
+    }
+
+    #[test]
+    fn ignored_ranges_are_neither_detected_nor_blurred() {
+        // 10〜14 フレーム目は無視する。そこで見つかるはずの顔 (12) は検出せず、
+        // 区間の外で見つかった顔 (8, 16) の hold も区間の中には広げない
+        let o = fake_run_ignoring(25, &[8, 12, 16], 2, 1, vec![10..15]);
+        assert_eq!(o.written, (0..25).collect::<Vec<u8>>());
+        assert!(o.detected.iter().all(|i| !(10..15).contains(i)));
+        assert_eq!(
+            o.blurred_at.keys().copied().collect::<Vec<_>>(),
+            vec![6, 7, 8, 9, 15, 16, 17, 18]
+        );
+        assert_eq!(o.frames_with_faces, 8);
+        assert_eq!(o.blurred, vec![6..10, 15..19], "連続するフレームはまとめる");
+    }
+
+    #[test]
+    fn ignore_to_end_of_video() {
+        let o = fake_run_ignoring(12, &[3, 9], 1, 1, vec![6..u64::MAX]);
+        assert_eq!(o.detected, (0..6).collect::<Vec<u8>>());
+        assert_eq!(o.blurred_at.keys().copied().collect::<Vec<_>>(), vec![2, 3, 4]);
+    }
+
+    #[test]
+    fn next_detect_skips_ignored_ranges() {
+        let s = Schedule::new(3, vec![4..10, 12..13]);
+        let detects: Vec<u64> = std::iter::successors(Some(s.next_detect(0)), |&i| Some(s.next_detect(i + 1)))
+            .take_while(|&i| i < 20)
+            .collect();
+        assert_eq!(detects, (0..20).filter(|&i| s.detects(i)).collect::<Vec<_>>());
+        assert_eq!(detects, vec![0, 3, 15, 18]);
+        assert_eq!(Schedule::new(1, vec![5..u64::MAX]).next_detect(5), u64::MAX);
+        assert_eq!(Schedule::new(2, vec![0..3]).next_detect(0), 4);
     }
 
     #[test]
