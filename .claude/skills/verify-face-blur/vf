@@ -1,0 +1,167 @@
+#!/usr/bin/env bash
+# face-blur を利用者と同じように CLI から動かし、証拠を残すための補助スクリプト。
+# 使い方は同じフォルダの SKILL.md を参照。
+set -euo pipefail
+
+ROOT=$(git rev-parse --show-toplevel)
+MAIN_ROOT=$(cd "$(git rev-parse --path-format=absolute --git-common-dir)/.." && pwd)
+BIN="$ROOT/target/release/face-blur"
+SAMPLE="${VF_SAMPLE:-$MAIN_ROOT/sample.mp4}"
+BASE="$ROOT/target/verify-face-blur"
+
+die() { echo "vf: $*" >&2; exit 2; }
+
+run_dir() {
+  local id="${VF_RUN:-}"
+  if [[ -z "$id" && -f "$BASE/current" ]]; then id=$(cat "$BASE/current"); fi
+  [[ -n "$id" ]] || die "実行がありません。先に 'vf new' を実行してください"
+  echo "$BASE/$id"
+}
+
+cmd_new() {
+  local id="${1:-$(date +%Y%m%d-%H%M%S)-$$}"
+  mkdir -p "$BASE/$id/scratch" "$BASE/$id/evidence"
+  echo "$id" > "$BASE/current"
+  echo "$BASE/$id"
+}
+
+cmd_build() {
+  (cd "$ROOT" && cargo build --release 2>&1 | tail -3)
+}
+
+cmd_doctor() {
+  local ok=1
+  check() { if eval "$2" >/dev/null 2>&1; then echo "ok   $1"; else echo "FAIL $1"; ok=0; fi; }
+  check "ffmpeg と ffprobe が PATH にある" "command -v ffmpeg && command -v ffprobe"
+  check "ffmpeg に libx264 がある" "ffmpeg -hide_banner -encoders | grep -q libx264"
+  check "release バイナリがある ($BIN)" "test -x '$BIN'"
+  if [[ -x "$BIN" ]]; then
+    local stale
+    stale=$(find "$ROOT/src" "$ROOT/Cargo.toml" "$ROOT/build.rs" -newer "$BIN" -type f | head -1)
+    if [[ -z "$stale" ]]; then echo "ok   バイナリがソースより新しい"; else echo "FAIL バイナリが古い ($stale の方が新しい)。'vf build' を実行"; ok=0; fi
+    echo "     version: $("$BIN" --version)  commit: $(git -C "$ROOT" rev-parse --short HEAD)$(git -C "$ROOT" diff --quiet || echo '+dirty')"
+  fi
+  if [[ -f "$SAMPLE" ]]; then echo "ok   サンプル動画: $SAMPLE"; else echo "warn サンプル動画がない ($SAMPLE)。顔のある動画の検証はできない。'vf synth' は使える"; fi
+  echo "     OS: $(uname -s) $(uname -r)"
+  if [[ -n "${VF_RUN:-}" || -f "$BASE/current" ]]; then echo "     run: $(run_dir)"; fi
+  [[ $ok == 1 ]]
+}
+
+# vf clip NAME START DURATION: sample.mp4 から切り出す(-c copy なので開始はキーフレームに丸まる)
+cmd_clip() {
+  local name=$1 start=$2 dur=$3 d; d=$(run_dir)
+  [[ -f "$SAMPLE" ]] || die "サンプル動画がありません: $SAMPLE"
+  ffmpeg -v error -y -ss "$start" -t "$dur" -i "$SAMPLE" -c copy "$d/scratch/$name.mp4"
+  echo "$d/scratch/$name.mp4"
+}
+
+# vf synth NAME [SECONDS]: 顔のない合成動画 (1920x1080 30fps、AAC 音声つき)
+cmd_synth() {
+  local name=$1 dur=${2:-2} d; d=$(run_dir)
+  ffmpeg -v error -y -f lavfi -i "testsrc2=size=1920x1080:rate=30:duration=$dur" \
+    -f lavfi -i "sine=frequency=440:sample_rate=48000:duration=$dur" \
+    -c:v libx264 -preset ultrafast -pix_fmt yuv420p -c:a aac -shortest "$d/scratch/$name.mp4"
+  echo "$d/scratch/$name.mp4"
+}
+
+# vf run NAME TAG [face-blur の引数...]: scratch/NAME.mp4 を処理して scratch/NAME.TAG.mp4 に書き出す
+cmd_run() {
+  local name=$1 tag=$2; shift 2
+  local d; d=$(run_dir)
+  local in="$d/scratch/$name.mp4" out="$d/scratch/$name.$tag.mp4" ev="$d/evidence/$name.$tag"
+  [[ -f "$in" ]] || die "入力がありません: $in"
+  local cmd=("$BIN" "$in" -o "$out" -y --dump-detections "$ev.detections.jsonl" "$@")
+  printf '%q ' "${cmd[@]}" > "$ev.cmd.txt"; echo >> "$ev.cmd.txt"
+  set +e
+  "${cmd[@]}" 2> >(tr '\r' '\n' | grep -v '^ *$' > "$ev.stderr.txt") > "$ev.stdout.txt"
+  local code=$?
+  set -e
+  sleep 0.2
+  echo "$code" > "$ev.exit.txt"
+  if [[ -f "$out" ]]; then
+    ffprobe -v error -count_frames -show_format -show_streams -print_format json "$out" > "$ev.ffprobe.json"
+  fi
+  echo "exit=$code"
+  grep -v '%' "$ev.stderr.txt" | tail -20 || true
+  echo "evidence: $ev.*"
+}
+
+# vf frame NAME TAG FRAME [X Y W H]: 入力と出力の同じフレームを左右に並べた PNG を作る。
+# 矩形を渡すと、その範囲 (前後に余白を足す) を拡大した PNG も作る
+cmd_frame() {
+  local name=$1 tag=$2 n=$3 d; d=$(run_dir)
+  local in="$d/scratch/$name.mp4" out="$d/scratch/$name.$tag.mp4" png="$d/evidence/$name.$tag.f$n"
+  ffmpeg -v error -y -i "$in" -i "$out" -filter_complex \
+    "[0]select=eq(n\,$n)[a];[1]select=eq(n\,$n)[b];[a][b]hstack" -frames:v 1 "$png.before-after.png"
+  echo "$png.before-after.png"
+  if [[ $# -ge 7 ]]; then
+    local x=${4%.*} y=${5%.*} w=${6%.*} h=${7%.*}
+    local px=$(( x - w )) py=$(( y - h )) pw=$(( w * 3 )) ph=$(( h * 3 ))
+    (( px < 0 )) && px=0; (( py < 0 )) && py=0
+    ffmpeg -v error -y -i "$in" -i "$out" -filter_complex \
+      "[0]select=eq(n\,$n),crop=$pw:$ph:$px:$py,scale=iw*4:ih*4:flags=neighbor[a];[1]select=eq(n\,$n),crop=$pw:$ph:$px:$py,scale=iw*4:ih*4:flags=neighbor[b];[a][b]hstack" \
+      -frames:v 1 "$png.crop.png"
+    echo "$png.crop.png"
+  fi
+}
+
+# vf diff NAME TAG FRAME X Y W H: 入力と出力の差 (輝度の平均絶対差、0〜255) を、
+# 矩形の中と、矩形から離れた下の隅の同じ大きさの範囲とで比べる
+cmd_diff() {
+  [[ $# -ge 7 ]] || die "使い方: vf diff NAME TAG FRAME X Y W H (矩形がない。vf box が失敗していないか確認)"
+  local name=$1 tag=$2 n=$3 d; d=$(run_dir)
+  local x=${4%.*} y=${5%.*} w=${6%.*} h=${7%.*}
+  local in="$d/scratch/$name.mp4" out="$d/scratch/$name.$tag.mp4"
+  yavg() {
+    ffmpeg -v error -i "$in" -i "$out" -filter_complex \
+      "[0]select=eq(n\,$n),format=gray[a];[1]select=eq(n\,$n),format=gray[b];[a][b]blend=all_mode=difference,crop=$3:$4:$1:$2,signalstats,metadata=print:key=lavfi.signalstats.YAVG:file=-" \
+      -frames:v 1 -f null - | sed -n 's/.*YAVG=//p'
+  }
+  local inside outside ox=0 oy=0
+  inside=$(yavg "$x" "$y" "$w" "$h")
+  # 顔から離れた場所: 顔が左側にあれば右下の隅、右側にあれば左下の隅
+  local fw fh
+  IFS=x read -r fw fh < <(ffprobe -v error -select_streams v:0 -show_entries stream=width,height -of csv=s=x:p=0 "$in")
+  oy=$(( fh - h - 1 )); if (( x < fw / 2 )); then ox=$(( fw - w - 1 )); fi
+  outside=$(yavg "$ox" "$oy" "$w" "$h")
+  local line="frame=$n face(${x},${y},${w}x${h}) diff=$inside  far-region(${ox},${oy}) diff=$outside"
+  echo "$line" | tee -a "$d/evidence/$name.$tag.diff.txt"
+}
+
+# vf box NAME TAG FRAME [I]: --dump-detections の結果から FRAME の I 番目 (既定 0) の顔の "X Y W H" を出す
+cmd_box() {
+  local name=$1 tag=$2 n=$3 i=${4:-0} d; d=$(run_dir)
+  python3 -I -c '
+import json, sys
+path, n, i = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+for line in open(path):
+    d = json.loads(line)
+    if d["frame"] == n:
+        f = d["faces"][i]
+        print(int(f["x"]), int(f["y"]), int(f["w"]), int(f["h"]))
+        sys.exit(0)
+sys.exit("フレーム %d に検出結果がありません" % n)
+' "$d/evidence/$name.$tag.detections.jsonl" "$n" "$i"
+}
+
+cmd_cleanup() {
+  local d; d=$(run_dir)
+  rm -rf "$d/scratch"
+  echo "scratch を消しました。証拠は残っています: $d/evidence"
+  ls "$d/evidence"
+}
+
+case "${1:-}" in
+  new) shift; cmd_new "$@" ;;
+  build) cmd_build ;;
+  doctor) cmd_doctor ;;
+  clip) shift; cmd_clip "$@" ;;
+  synth) shift; cmd_synth "$@" ;;
+  run) shift; cmd_run "$@" ;;
+  frame) shift; cmd_frame "$@" ;;
+  diff) shift; cmd_diff "$@" ;;
+  box) shift; cmd_box "$@" ;;
+  cleanup) cmd_cleanup ;;
+  dir) run_dir ;;
+  *) sed -n '2,3p' "$0"; echo "commands: new build doctor clip synth run box frame diff cleanup dir"; exit 2 ;;
+esac
