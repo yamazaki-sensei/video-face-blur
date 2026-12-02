@@ -355,6 +355,17 @@ fn cli_rejects_bad_threshold() {
 }
 
 #[test]
+fn cli_rejects_bad_ignore_range() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("in.mp4");
+    std::fs::write(&src, b"x").unwrap();
+    for range in ["1:50-1:46", "abc", "1:75-2:00"] {
+        let out = cli(&[src.to_str().unwrap(), "--ignore", range]);
+        assert_eq!(out.status.code(), Some(2), "{range}");
+    }
+}
+
+#[test]
 fn cli_end_to_end() {
     if !has_ffmpeg() {
         return;
@@ -365,14 +376,20 @@ fn cli_end_to_end() {
         sample_1080p().to_str().unwrap(),
         "-o",
         out.to_str().unwrap(),
-        "-q",
         "--preset",
         "ultrafast",
         "--mode",
         "mosaic",
         "--detect-every",
         "2",
+        "--ignore",
+        "0:00.5-1",
+        "--ignore",
+        "1.5-",
     ]);
-    assert_eq!(res.status.code(), Some(0), "{}", String::from_utf8_lossy(&res.stderr));
+    let stderr = String::from_utf8_lossy(&res.stderr);
+    assert_eq!(res.status.code(), Some(0), "{stderr}");
     assert!(std::fs::metadata(&out).unwrap().len() > 0);
+    assert!(stderr.contains("ぼかさない区間: 0:00.5-0:01, 0:01.5-"), "{stderr}");
+    assert!(stderr.contains("ぼかした区間: なし"), "顔のない動画: {stderr}");
 }

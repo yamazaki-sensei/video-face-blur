@@ -56,6 +56,17 @@ face-blur input.mp4 --detector both
 
 # MediaPipe (BlazeFace full-range) で検出する。macOS では --accel coreml で速くなる
 face-blur input.mp4 --detector mediapipe --accel coreml
+
+# 誤検出が出る区間をぼかさない(1:46〜1:50 と、4:48 から最後まで)
+face-blur input.mp4 --ignore 1:46-1:50 --ignore 4:48-
+```
+
+処理が終わると、ぼかしを入れた区間を一覧で表示します。時刻は `--ignore` にそのまま渡せる形です。
+
+```text
+ぼかした区間 (2 か所):
+  0:04.704-0:05.071      フレーム 141〜151 (11 フレーム)
+  0:05.538-0:06.439      フレーム 166〜192 (27 フレーム)
 ```
 
 ### 主なオプション
@@ -73,6 +84,7 @@ face-blur input.mp4 --detector mediapipe --accel coreml
 | `--detect-width` | `combined`: `960`<br>`both`・`yunet`: `1280` | YuNet で検出するときに縮小する幅(px)。`0` で縮小しない。`vision` と `mediapipe` では使わない |
 | `--hold` | `5` | 前後何フレームの検出結果を使って補完するか(ちらつき防止) |
 | `--detect-every` | `1` | 何フレームに 1 回顔を検出するか。`2`〜`3` で CPU 使用量が減る(`--hold` は自動で N-1 以上になる) |
+| `--ignore START-END` | | この区間では顔を検出してもぼかさない(誤検出が出る場面などに)。時刻は `90`・`1:30`・`1:02:03.5` の形で、秒は小数も可。`4:48-` で最後まで、`-0:10` で最初から。何回でも指定できる。区間内のフレームは元のまま書き出し、区間の外で見つかった顔の補完 (`--hold`) も区間には広げない |
 | `--no-shape-check` | | YuNet の検出で、顔の形(縦横比と目の間隔)による誤検出の除外をしない |
 | `--threads` | `2` | YuNet・MediaPipe の推論に使うスレッド数 |
 | `--accel` | `cpu` | YuNet・MediaPipe の推論を行う場所。`coreml` は macOS の Neural Engine / GPU |
@@ -105,7 +117,8 @@ face-blur input.mp4 --detector mediapipe --accel coreml
    `--detector mediapipe` では MediaPipe の BlazeFace (full-range) を ONNX Runtime で推論する。
    入力が 192x192 と小さいので、Vision と同じく画面全体と 6 枚のタイルに分け、7 枚をまとめて 1 回で推論する。
    前処理(アスペクト比を保った縮小と余白)・後処理(アンカーからの復元と、重なる候補の重み付け平均)は MediaPipe と同じ
-4. 前後 `--hold` フレームで見つかった顔もまとめてぼかす。横を向いた瞬間などに検出が途切れても顔が一瞬見えてしまうのを防ぐ
+4. 前後 `--hold` フレームで見つかった顔もまとめてぼかす。横を向いた瞬間などに検出が途切れても顔が一瞬見えてしまうのを防ぐ。
+   `--ignore` の区間では顔を検出せず、ぼかしもしない
 5. `ffmpeg` (libx264 / VideoToolbox) で H.264 にエンコードし、元の音声を多重化。ビットレートは元動画の値を上限にする
 
 デコード・検出とぼかし・エンコードは別スレッドで動き、フレームのバッファは使い回します。
