@@ -282,8 +282,9 @@ function focusTrack(id, seek) {
   document.querySelectorAll(".track").forEach((el) => el.classList.toggle("active", Number(el.dataset.id) === id));
   if (seek) {
     const r = trackRange(analysis.tracks[id]);
+    // その場面の頭で止めておく。再生は利用者が始める
+    video.pause();
     video.currentTime = r.startSec + 0.001;
-    video.play().catch(() => {});
   }
   draw();
 }

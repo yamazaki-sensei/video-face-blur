@@ -288,6 +288,16 @@ fn detector_choices() -> Vec<(DetectorKind, &'static str, &'static str)> {
         .collect()
 }
 
+/// GUI の既定の検出器。macOS では誤検出がいちばん少ない both (一覧で外す手間が減る)。
+/// 見逃しは増えるので、気になれば画面で vision などに切り替える。CLI の既定 (vision) とは違う
+fn default_detector() -> DetectorKind {
+    if cfg!(target_os = "macos") {
+        DetectorKind::Both
+    } else {
+        DetectorKind::default()
+    }
+}
+
 /// CLI の --detector に渡す名前 (vision など)
 fn detector_name(kind: DetectorKind) -> String {
     kind.to_possible_value()
@@ -300,7 +310,7 @@ fn detectors_json() -> Value {
         .into_iter()
         .map(|(k, label, hint)| json!({ "value": detector_name(k), "label": label, "hint": hint }))
         .collect();
-    json!({ "default": detector_name(DetectorKind::default()), "choices": choices })
+    json!({ "default": detector_name(default_detector()), "choices": choices })
 }
 
 fn start_analyze(state: &Shared, body: &Value) -> Result<Value> {
@@ -310,7 +320,7 @@ fn start_analyze(state: &Shared, body: &Value) -> Result<Value> {
     }
     let kind = match body["detector"].as_str() {
         Some(name) => DetectorKind::from_str(name, true).map_err(|_| anyhow!("知らない検出器です: {name}"))?,
-        None => DetectorKind::default(),
+        None => default_detector(),
     };
     if !detector_choices().iter().any(|(k, _, _)| *k == kind) {
         bail!("この OS では使えない検出器です: {}", detector_name(kind));
