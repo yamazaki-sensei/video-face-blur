@@ -26,6 +26,8 @@ header h1 { font-size: 15px; margin: 0 8px 0 0; }
 .picker { display: flex; gap: 6px; align-items: center; color: var(--muted); }
 .picker select { font: inherit; padding: 6px; border-radius: 6px; border: 1px solid var(--line);
                  background: var(--bg); color: var(--text); }
+.build { color: var(--muted); font-size: 12px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; white-space: nowrap; }
+.build .dirty { color: var(--drop); }
 button { font: inherit; padding: 7px 14px; border-radius: 6px; border: 1px solid var(--line);
          background: var(--panel); color: var(--text); cursor: pointer; }
 button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-text); font-weight: 600; }
@@ -101,6 +103,7 @@ aside .foot .hint { color: var(--muted); font-size: 12px; }
     <select id="detector"></select>
   </label>
   <button id="analyze" class="primary">解析する</button>
+  <span id="build" class="build"></span>
 </header>
 <main>
   <section id="welcome" class="notice">
@@ -485,6 +488,14 @@ async function loadDetectors() {
   hint();
 }
 loadDetectors().catch((e) => console.error(e));
+
+// 動かしているバイナリのコミット。未コミットの変更を含めてビルドしたなら印を付ける
+api("/api/version").then((v) => {
+  const el = $("build");
+  el.textContent = v.commit ? `${v.commit}` : `v${v.version}`;
+  if (v.dirty) el.append(Object.assign(document.createElement("span"), { className: "dirty", textContent: " +未コミットの変更" }));
+  el.title = [`face-blur ${v.version}`, v.branch && `ブランチ ${v.branch}`, v.commit && `コミット ${v.commit}`].filter(Boolean).join("\n");
+}).catch((e) => console.error(e));
 $("path").addEventListener("keydown", (e) => { if (e.key === "Enter") startAnalyze(); });
 
 async function startAnalyze() {

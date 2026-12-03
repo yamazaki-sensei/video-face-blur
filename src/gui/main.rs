@@ -116,6 +116,7 @@ fn handle(mut req: Request, state: &Shared, port: u16) -> Result<()> {
         (Method::Get, "/video") => return serve_video(req, state),
         (Method::Get, "/api/status") => Ok(status(state)),
         (Method::Get, "/api/detectors") => Ok(detectors_json()),
+        (Method::Get, "/api/version") => Ok(version_json()),
         (Method::Get, "/api/analysis") => analysis_json(state),
         (Method::Post, "/api/pick") => pick_file(),
         (Method::Post, "/api/analyze") => read_json(&mut req).and_then(|body| start_analyze(state, &body)),
@@ -154,6 +155,16 @@ fn read_json(req: &mut Request) -> Result<Value> {
     let mut body = String::new();
     req.as_reader().read_to_string(&mut body)?;
     Ok(serde_json::from_str(&body)?)
+}
+
+/// ビルドしたときの git のコミット (build.rs が入れる)
+fn version_json() -> Value {
+    json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "commit": env!("FACE_BLUR_GIT_COMMIT"),
+        "branch": env!("FACE_BLUR_GIT_BRANCH"),
+        "dirty": env!("FACE_BLUR_GIT_DIRTY") == "true",
+    })
 }
 
 fn status(state: &Shared) -> Value {
