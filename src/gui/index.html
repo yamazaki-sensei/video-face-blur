@@ -169,7 +169,7 @@ async function poll() {
     $("busy-title").textContent = s.phase === "analyzing" ? "動画全体の顔を検出しています" : "選んだ場所をぼかして書き出しています";
     const pct = s.total ? Math.min(100, s.done * 100 / s.total) : 0;
     $("busy-bar").style.width = pct + "%";
-    $("busy-text").textContent = s.total ? `${s.done} / ${s.total} フレーム (${pct.toFixed(1)}%)` : `${s.done} フレーム`;
+    $("busy-text").textContent = progressText(s, pct);
   } else if (s.phase === "error") {
     show("failed");
     $("failed-text").textContent = s.detail;
@@ -180,6 +180,23 @@ async function poll() {
   }
   lastPhase = s.phase;
   setTimeout(poll, busy ? 300 : 1000);
+}
+
+// CLI と同じく、始めてからの平均の速さで残り時間を見積もる
+function progressText(s, pct) {
+  const fps = s.elapsed > 0 ? s.done / s.elapsed : 0;
+  const parts = [s.total ? `${s.done} / ${s.total} フレーム (${pct.toFixed(1)}%)` : `${s.done} フレーム`];
+  if (fps > 0) {
+    parts.push(`${fps.toFixed(1)} fps`);
+    if (s.total) parts.push(`残り ${fmtRemaining(Math.max(0, s.total - s.done) / fps)}`);
+  }
+  return parts.join("  ・  ");
+}
+
+// mm:ss。1 時間を超えても分で数える (75:03 など)
+function fmtRemaining(sec) {
+  const total = Math.ceil(sec);
+  return `${String(Math.floor(total / 60)).padStart(2, "0")}:${String(total % 60).padStart(2, "0")}`;
 }
 
 async function enterReview(s) {

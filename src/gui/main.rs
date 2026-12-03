@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
@@ -44,6 +45,8 @@ struct State {
     input: Option<PathBuf>,
     /// 処理済みのフレーム数と全体のフレーム数
     progress: (u64, Option<u64>),
+    /// 今の処理を始めた時刻 (fps と残り時間の計算に使う)
+    started: Option<Instant>,
     analysis: Option<Arc<(Analysis, Vec<Track>)>>,
     cancel: Arc<AtomicBool>,
 }
@@ -166,6 +169,7 @@ fn status(state: &Shared) -> Value {
         "input": s.input.as_ref().map(|p| p.display().to_string()),
         "done": s.progress.0,
         "total": s.progress.1,
+        "elapsed": s.started.map(|t| t.elapsed().as_secs_f64()),
     })
 }
 
@@ -225,6 +229,7 @@ fn start_job(
         s.phase = phase;
         s.input = Some(input);
         s.progress = (0, None);
+        s.started = Some(Instant::now());
         s.cancel = Arc::new(AtomicBool::new(false));
         s.cancel.clone()
     };
