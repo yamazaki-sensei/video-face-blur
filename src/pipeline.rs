@@ -15,7 +15,7 @@ use std::time::Instant;
 
 use anyhow::{Result, anyhow, bail};
 
-use crate::blur::{BlurOptions, Blurrer};
+use crate::blur::{BlurOptions, Blurrer, ManualBlur};
 use crate::detector::{DetectorOptions, FaceBox, Frame, Source, create_detector};
 use crate::interval::TimeRange;
 use crate::video_io::{EncodeOptions, FrameReader, FrameSink, FrameSource, VideoInfo, VideoWriter, probe};
@@ -35,6 +35,8 @@ pub struct Options {
     pub detections_log: Option<PathBuf>,
     /// 顔を検出してもぼかさない区間
     pub ignore: Vec<TimeRange>,
+    /// 検出とは別に、利用者が指定した時間だけぼかす円 (前後のフレームには広げない)
+    pub manual: Vec<ManualBlur>,
 }
 
 impl Default for Options {
@@ -49,6 +51,7 @@ impl Default for Options {
             hw_decode: true,
             detections_log: None,
             ignore: Vec::new(),
+            manual: Vec::new(),
         }
     }
 }
@@ -69,6 +72,9 @@ pub struct Stats {
 pub struct Interrupted;
 
 pub type Progress<'a> = &'a mut dyn FnMut(u64, Option<u64>);
+
+/// フレームにぼかしをかける関数。フレーム番号・フレーム・前後 hold フレームで見つかった顔を受け取り、ぼかしたら true を返す
+pub type BlurFn<'a> = &'a mut dyn FnMut(u64, &mut [u8], &[FaceBox]) -> bool;
 
 /// 顔を検出する関数。フレーム番号とフレームを受け取る
 pub type DetectFn<'a> = &'a mut dyn FnMut(u64, Frame<'_>) -> Result<Vec<FaceBox>>;
@@ -125,7 +131,7 @@ pub fn analyze(input: &Path, opts: &Options, progress: Option<Progress<'_>>, can
             }
             Ok(found)
         },
-        &mut |_, _| {},
+        &mut |_, _, boxes| !boxes.is_empty(),
         opts.hold_frames,
         &schedule(opts, &info),
         progress,
@@ -196,12 +202,25 @@ fn encode(
     let audio = if opts.keep_audio { Some(input) } else { None };
     let writer = VideoWriter::create(output, &info, audio, &opts.encode)?;
     let (w, h) = (info.width, info.height);
+    let fps = info.fps.as_f64();
+    let manual: Vec<(Range<u64>, FaceBox)> = opts.manual.iter().map(|m| (m.frames(fps), m.face_box())).collect();
     let counts = run(
         &info,
         reader,
         writer,
         detect,
-        &mut |frame, boxes| blurrer.apply(frame, w, h, boxes),
+        &mut |index, frame, boxes| {
+            let manual: Vec<FaceBox> = manual
+                .iter()
+                .filter(|(frames, _)| frames.contains(&index))
+                .map(|(_, b)| *b)
+                .collect();
+            if boxes.is_empty() && manual.is_empty() {
+                return false;
+            }
+            blurrer.apply(frame, w, h, &[boxes, &manual].concat());
+            true
+        },
         opts.hold_frames,
         &schedule(opts, &info),
         progress,
@@ -288,7 +307,7 @@ pub fn run<S: FrameSource + Send, W: FrameSink + Send>(
     source: S,
     sink: W,
     detect: DetectFn<'_>,
-    blur: &mut dyn FnMut(&mut [u8], &[FaceBox]),
+    blur: BlurFn<'_>,
     hold: usize,
     schedule: &Schedule,
     mut progress: Option<Progress<'_>>,
@@ -339,12 +358,11 @@ pub fn run<S: FrameSource + Send, W: FrameSink + Send>(
                         boxes.extend_from_slice(dets);
                     }
                 }
-                if !boxes.is_empty() && !schedule.ignored(index) {
+                if !schedule.ignored(index) && blur(index, &mut frame, &boxes) {
                     match blurred.last_mut() {
                         Some(r) if r.end == index => r.end += 1,
                         _ => blurred.push(index..index + 1),
                     }
-                    blur(&mut frame, &boxes);
                 }
                 out_tx.send(frame).map_err(|_| anyhow!("書き出しが止まりました"))?;
                 // 今後参照されない古い検出結果を捨てる
@@ -604,8 +622,12 @@ mod tests {
             FakeSource { next: 0, n },
             FakeSink(written.clone()),
             &mut |_, f| det.detect(f),
-            &mut |frame, boxes| {
+            &mut |_, frame, boxes| {
+                if boxes.is_empty() {
+                    return false;
+                }
                 blurred_at.insert(frame[0], boxes.len());
+                true
             },
             hold,
             &Schedule::new(every, ignore),

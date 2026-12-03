@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 
 use clap::ValueEnum;
-use face_blur::blur::expand_box;
+use face_blur::blur::{ManualBlur, expand_box};
 use face_blur::detector::{DetectorKind, DetectorOptions};
 use face_blur::pipeline::{Analysis, Interrupted, Options, analyze, render};
 use face_blur::review::{Track, build_tracks, kept_faces};
@@ -360,6 +360,7 @@ fn start_render(state: &Shared, body: &Value) -> Result<Value> {
         .unwrap_or_default();
     let opts = Options {
         encode: encode_options(body["quality"].as_str().unwrap_or("high")),
+        manual: parse_manual(&body["manual"])?,
         ..Options::default()
     };
     let output = free_output_path(&input);
@@ -372,6 +373,42 @@ fn start_render(state: &Shared, body: &Value) -> Result<Value> {
         result.map(|_| Phase::Done(output))
     })?;
     Ok(json!({}))
+}
+
+/// 画面で加えた円形のぼかし [{x, y, radius, start, end}, ...] を読む
+fn parse_manual(v: &Value) -> Result<Vec<ManualBlur>> {
+    let Some(items) = v.as_array() else {
+        return Ok(Vec::new());
+    };
+    items
+        .iter()
+        .map(|item| {
+            let num = |k: &str| {
+                item[k]
+                    .as_f64()
+                    .filter(|n| n.is_finite())
+                    .ok_or_else(|| anyhow!("手動のぼかしの {k} が数値ではありません"))
+            };
+            let m = ManualBlur {
+                x: num("x")? as f32,
+                y: num("y")? as f32,
+                radius: num("radius")? as f32,
+                start: num("start")?,
+                end: num("end")?,
+            };
+            if m.radius <= 0.0 {
+                bail!("手動のぼかしの半径は正の値にしてください");
+            }
+            if m.start < 0.0 || m.end <= m.start {
+                bail!(
+                    "手動のぼかしの終了は開始より後にしてください ({:.1}〜{:.1} 秒)",
+                    m.start,
+                    m.end
+                );
+            }
+            Ok(m)
+        })
+        .collect()
 }
 
 /// <入力名>_blurred.mp4。すでにあれば _blurred-2.mp4 のように番号を付け、既存のファイルは上書きしない

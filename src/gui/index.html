@@ -71,6 +71,25 @@ aside .foot select { font: inherit; padding: 6px; border-radius: 6px; border: 1p
                      background: var(--bg); color: var(--text); }
 aside .foot .hint { color: var(--muted); font-size: 12px; }
 .empty { color: var(--muted); padding: 24px 12px; text-align: center; }
+:root { --manual: #1f9d55; }
+@media (prefers-color-scheme: dark) { :root { --manual: #3ddc84; } }
+.region.manual { box-shadow: 0 0 0 2px var(--manual); }
+.region.manual.blurred { backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px); }
+#overlay.adding { pointer-events: auto; cursor: crosshair; }
+.stage.adding { outline: 3px solid var(--manual); }
+.manual-panel { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 12px; margin-top: 12px; }
+.manual-panel .bar-row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+.manual-panel h3 { font-size: 14px; margin: 0 8px 0 0; }
+.manual-panel input[type=number] { width: 76px; font: inherit; padding: 4px 6px; border-radius: 6px;
+  border: 1px solid var(--line); background: var(--bg); color: var(--text); font-variant-numeric: tabular-nums; }
+.manual-panel label { display: flex; gap: 4px; align-items: center; color: var(--muted); }
+#add-manual[aria-pressed=true] { background: var(--manual); border-color: var(--manual); color: #fff; font-weight: 600; }
+#manual-list { margin-top: 8px; display: grid; gap: 4px; }
+.manual-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; padding: 6px; border-radius: 6px; cursor: pointer; }
+.manual-row:hover { background: var(--soft); }
+.manual-row.active { background: var(--soft); outline: 2px solid var(--manual); }
+.manual-row .name { font-weight: 600; min-width: 28px; color: var(--manual); }
+.manual-row button { padding: 3px 8px; font-size: 12px; }
 </style>
 </head>
 <body>
@@ -114,6 +133,16 @@ aside .foot .hint { color: var(--muted); font-size: 12px; }
       </div>
       <canvas id="timeline"></canvas>
       <p class="controls">プレビューのぼかしは目安です。書き出す動画では、選んだ場所に本来のぼかしがかかります。</p>
+      <div class="manual-panel">
+        <div class="bar-row">
+          <h3>手動のぼかし</h3>
+          <button id="add-manual" aria-pressed="false">クリックでぼかしを追加</button>
+          <label>半径 <input type="number" id="manual-radius" min="1" step="1" value="80"> px</label>
+          <label>長さ <input type="number" id="manual-length" min="0.1" step="0.1" value="2.0"> 秒</label>
+        </div>
+        <p class="controls" id="manual-hint">ボタンを押してから動画の上をクリックすると、その点を中心に円形のぼかしを加えます。今の時刻から「長さ」の間ぼかします。追加をやめるにはもう一度ボタンを押すか Esc。</p>
+        <div id="manual-list"></div>
+      </div>
     </div>
     <aside>
       <div class="head">
@@ -142,6 +171,10 @@ const video = $("video");
 let analysis = null;        // /api/analysis の結果
 let keep = new Set();       // ぼかすトラックの id
 let focusId = null;         // 一覧で選んでいるトラック
+// 手動で加えた円形のぼかし {id, x, y, radius, start, end}。座標と半径はフレームの px、時間は 0.1 秒単位の秒
+let manuals = [];
+let nextManualId = 1;
+let focusManual = null;
 let lastPhase = null;
 let videoLoadedFor = null;
 
@@ -211,6 +244,9 @@ async function enterReview(s) {
   if (!analysis || lastPhase === "analyzing") {
     analysis = await api("/api/analysis");
     keep = new Set(analysis.tracks.map((t) => t.id));
+    manuals = [];
+    focusManual = null;
+    buildManualList();
     focusId = null;
     buildList();
   }
@@ -349,6 +385,14 @@ function draw(mediaTime) {
     if (id === focusId) cls.push("focus");
     html.push(`<div class="${cls.join(" ")}" style="left:${x * scale}px;top:${y * scale}px;width:${w * scale}px;height:${h * scale}px"></div>`);
   }
+  for (const m of manuals) {
+    if (!manualFrames(m).has(frame)) continue;
+    const cls = ["region", "manual"];
+    if (showBlur) cls.push("blurred");
+    if (m.id === focusManual) cls.push("focus");
+    const d = m.radius * 2 * scale;
+    html.push(`<div class="${cls.join(" ")}" style="left:${(m.x - m.radius) * scale}px;top:${(m.y - m.radius) * scale}px;width:${d}px;height:${d}px"></div>`);
+  }
   overlay.innerHTML = html.join("");
   $("clock").textContent = `${fmtTime(time)} (フレーム ${frame})`;
   drawTimeline(time);
@@ -372,6 +416,11 @@ function drawTimeline(time) {
     ctx.fillRect(x0, top, x1 - x0, h - top * 2);
   }
   ctx.globalAlpha = 1;
+  ctx.fillStyle = css.getPropertyValue("--manual").trim();
+  for (const m of manuals) {
+    const x0 = m.start / total * w, x1 = Math.max(x0 + 2, m.end / total * w);
+    ctx.fillRect(x0, h - 6, x1 - x0, m.id === focusManual ? 6 : 4);
+  }
   ctx.fillStyle = css.getPropertyValue("--text").trim();
   ctx.fillRect(time / total * w - 1, 0, 2, h);
 }
@@ -456,9 +505,110 @@ $("all-off").onclick = () => analysis.tracks.forEach((t) => setKeep(t.id, false)
 $("render").onclick = async () => {
   video.pause();
   try {
-    await api("/api/render", { keep: [...keep], quality: $("quality").value });
+    const manual = manuals.map(({ x, y, radius, start, end }) => ({ x, y, radius, start, end }));
+    await api("/api/render", { keep: [...keep], quality: $("quality").value, manual });
   } catch (e) { alert(e.message); }
 };
+
+// ---- 手動のぼかし ----
+const round1 = (t) => Math.round(t * 10) / 10;
+const duration = () => Math.floor(analysis.frames / analysis.fps * 10) / 10;
+
+// 書き出しと同じく、時刻 i / fps が [start, end) に入るフレーム
+function manualFrames(m) {
+  const first = (t) => Math.max(0, Math.ceil(t * analysis.fps - 1e-6));
+  const a = first(m.start), b = first(m.end);
+  return { has: (f) => a <= f && f < b };
+}
+
+function setAdding(on) {
+  $("add-manual").setAttribute("aria-pressed", on);
+  $("overlay").classList.toggle("adding", on);
+  $("stage").classList.toggle("adding", on);
+}
+$("add-manual").onclick = () => setAdding($("add-manual").getAttribute("aria-pressed") !== "true");
+addEventListener("keydown", (e) => { if (e.key === "Escape") setAdding(false); });
+
+$("overlay").addEventListener("click", (e) => {
+  if (!analysis || !$("overlay").classList.contains("adding")) return;
+  video.pause();
+  const rect = e.currentTarget.getBoundingClientRect();
+  const k = analysis.width / rect.width;
+  const start = Math.min(round1(Math.floor(video.currentTime * 10) / 10), Math.max(0, duration() - 0.1));
+  const length = Math.max(0.1, round1(Number($("manual-length").value) || 2));
+  const m = {
+    id: nextManualId++,
+    x: Math.round((e.clientX - rect.left) * k),
+    y: Math.round((e.clientY - rect.top) * k),
+    radius: Math.max(1, Math.round(Number($("manual-radius").value) || 80)),
+    start,
+    end: Math.min(duration(), round1(start + length)),
+  };
+  manuals.push(m);
+  focusManual = m.id;
+  buildManualList();
+  draw();
+});
+
+function numberInput(value, step, min, onChange) {
+  const input = Object.assign(document.createElement("input"), { type: "number", step, min, value });
+  input.onclick = (e) => e.stopPropagation();
+  input.onchange = () => { onChange(Number(input.value)); };
+  return input;
+}
+
+function label(text, ...children) {
+  const l = document.createElement("label");
+  l.append(text, ...children);
+  return l;
+}
+
+function updateManual(m, patch) {
+  Object.assign(m, patch);
+  m.radius = Math.max(1, Math.round(m.radius) || 1);
+  m.start = Math.min(Math.max(0, round1(m.start) || 0), Math.max(0, duration() - 0.1));
+  m.end = Math.min(duration(), Math.max(round1(m.end) || 0, round1(m.start + 0.1)));
+  buildManualList();
+  draw();
+}
+
+function buildManualList() {
+  const list = $("manual-list");
+  list.innerHTML = "";
+  manuals.sort((a, b) => a.start - b.start || a.id - b.id);
+  for (const m of manuals) {
+    const row = document.createElement("div");
+    row.className = "manual-row" + (m.id === focusManual ? " active" : "");
+    const name = Object.assign(document.createElement("span"), { className: "name", textContent: `#${m.id}` });
+    const button = (text, onClick) => {
+      const b = Object.assign(document.createElement("button"), { textContent: text });
+      b.onclick = (e) => { e.stopPropagation(); onClick(); };
+      return b;
+    };
+    row.append(
+      name,
+      label("半径", numberInput(m.radius, 1, 1, (v) => updateManual(m, { radius: v })), "px"),
+      label("開始", numberInput(m.start.toFixed(1), 0.1, 0, (v) => updateManual(m, { start: v })), "秒"),
+      label("終了", numberInput(m.end.toFixed(1), 0.1, 0.1, (v) => updateManual(m, { end: v })), "秒"),
+      button("今を開始", () => updateManual(m, { start: Math.floor(video.currentTime * 10) / 10 })),
+      button("今を終了", () => updateManual(m, { end: Math.ceil(video.currentTime * 10) / 10 })),
+      button("削除", () => {
+        manuals = manuals.filter((x) => x !== m);
+        if (focusManual === m.id) focusManual = null;
+        buildManualList();
+        draw();
+      }),
+    );
+    row.onclick = () => {
+      focusManual = m.id;
+      video.pause();
+      video.currentTime = m.start + 0.001;
+      buildManualList();
+      draw();
+    };
+    list.append(row);
+  }
+}
 
 poll();
 </script>

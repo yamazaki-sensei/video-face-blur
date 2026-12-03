@@ -5,7 +5,10 @@ use std::collections::HashMap;
 use fast_image_resize::images::{Image, ImageRef};
 use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
 
-use crate::detector::FaceBox;
+use std::ops::Range;
+
+use crate::detector::{FaceBox, Source};
+use crate::interval::TimeRange;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum Mode {
@@ -38,6 +41,40 @@ impl Default for BlurOptions {
             strength: 1.0,
             padding: 0.25,
             shape: Shape::Ellipse,
+        }
+    }
+}
+
+/// 利用者が画面で指定した円形のぼかし。中心と半径はフレームの px、時間は秒の区間 [start, end)
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ManualBlur {
+    pub x: f32,
+    pub y: f32,
+    pub radius: f32,
+    pub start: f64,
+    pub end: f64,
+}
+
+impl ManualBlur {
+    /// ぼかすフレーム番号の範囲。--ignore と同じく、時刻 i / fps が区間に入るフレーム
+    pub fn frames(&self, fps: f64) -> Range<u64> {
+        TimeRange {
+            start: self.start,
+            end: Some(self.end),
+        }
+        .to_frames(fps)
+    }
+
+    /// 円に外接する正方形。Source::Manual なので padding で広げず、楕円のマスクで円になる
+    pub fn face_box(&self) -> FaceBox {
+        FaceBox {
+            x: self.x - self.radius,
+            y: self.y - self.radius,
+            w: self.radius * 2.0,
+            h: self.radius * 2.0,
+            score: 1.0,
+            source: Source::Manual,
+            ..Default::default()
         }
     }
 }
@@ -226,7 +263,14 @@ impl Blurrer {
         // 元フレームからぼかすことで、重なった顔が二重処理で崩れないようにする
         let patches: Vec<_> = boxes
             .iter()
-            .filter_map(|b| expand_box(b, self.opts.padding, width, height))
+            .filter_map(|b| {
+                let padding = if b.source == Source::Manual {
+                    0.0
+                } else {
+                    self.opts.padding
+                };
+                expand_box(b, padding, width, height)
+            })
             .map(|(x0, y0, x1, y1)| {
                 let (x0, y0, x1, y1) = (x0 as usize, y0 as usize, x1 as usize, y1 as usize);
                 let mut patch = Vec::with_capacity((x1 - x0) * (y1 - y0) * 3);
@@ -385,6 +429,42 @@ mod tests {
             })
             .apply(&mut frame, 400, 300, &boxes);
         }
+    }
+
+    #[test]
+    fn manual_blur_is_a_circle_without_padding() {
+        let (w, h) = (200usize, 200usize);
+        let original = noise(w, h);
+        let mut frame = original.clone();
+        let m = ManualBlur {
+            x: 100.0,
+            y: 100.0,
+            radius: 40.0,
+            start: 0.0,
+            end: 1.0,
+        };
+        Blurrer::new(BlurOptions::default()).apply(&mut frame, w as u32, h as u32, &[m.face_box()]);
+        let changed = |x: usize, y: usize| (0..3).any(|c| frame[(y * w + x) * 3 + c] != original[(y * w + x) * 3 + c]);
+        assert!(changed(100, 100), "中心はぼける");
+        assert!(
+            !changed(100, 145) && !changed(145, 100),
+            "半径の外 (padding で広げない)"
+        );
+        // 外接する正方形の中でも、角 (中心から 51px) は円の外。ふちのぼかしは 6px までしか広がらない
+        assert!(!changed(136, 136), "正方形の角は円の外");
+    }
+
+    #[test]
+    fn manual_blur_frames_follow_tenths_of_a_second() {
+        let m = ManualBlur {
+            x: 0.0,
+            y: 0.0,
+            radius: 1.0,
+            start: 1.2,
+            end: 1.5,
+        };
+        assert_eq!(m.frames(30.0), 36..45);
+        assert_eq!(m.frames(30000.0 / 1001.0), 36..45);
     }
 
     #[test]
