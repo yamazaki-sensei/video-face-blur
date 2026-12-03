@@ -389,8 +389,19 @@ function regionsAt(frame) {
   return out;
 }
 
+// 時刻 time に画面に出ているフレーム。フレーム i は i / fps から次のフレームまで表示されるので、四捨五入ではなく切り捨てる
+// (一時停止した時刻がフレームの後半にあると、四捨五入では次のフレームになる)。1e-3 は浮動小数の誤差の分
 function currentFrame(time) {
-  return Math.min(analysis.frames - 1, Math.max(0, Math.round(time * analysis.fps)));
+  return Math.min(analysis.frames - 1, Math.max(0, Math.floor(time * analysis.fps + 1e-3)));
+}
+
+// 今画面に出ているフレームを必ず含む 0.1 秒刻みの開始・終了。
+// video.currentTime をそのまま 0.1 秒に切り捨てると、表示中のフレームの頭より後ろになり、ぼかしが次のフレームからになることがある
+function frameStart() {
+  return round1(Math.floor(currentFrame(video.currentTime) / analysis.fps * 10) / 10);
+}
+function frameEnd() {
+  return round1(Math.floor(currentFrame(video.currentTime) / analysis.fps * 10) / 10 + 0.1);
 }
 
 function draw(mediaTime) {
@@ -556,7 +567,8 @@ $("render").onclick = async () => {
 
 // ---- 手動のぼかし ----
 const round1 = (t) => Math.round(t * 10) / 10;
-const duration = () => Math.floor(analysis.frames / analysis.fps * 10) / 10;
+// 0.1 秒刻みに切り上げる。切り捨てると最後の数フレームを手動のぼかしの範囲に入れられない
+const duration = () => Math.ceil(analysis.frames / analysis.fps * 10 - 1e-6) / 10;
 
 // 書き出しと同じく、時刻 i / fps が [start, end) に入るフレーム
 function manualFrames(m) {
@@ -578,7 +590,7 @@ $("overlay").addEventListener("click", (e) => {
   video.pause();
   const rect = e.currentTarget.getBoundingClientRect();
   const k = analysis.width / rect.width;
-  const start = Math.min(round1(Math.floor(video.currentTime * 10) / 10), Math.max(0, duration() - 0.1));
+  const start = Math.min(frameStart(), Math.max(0, duration() - 0.1));
   const length = Math.max(0.1, round1(Number($("manual-length").value) || 2));
   const m = {
     id: nextManualId++,
@@ -635,8 +647,8 @@ function buildManualList() {
       label("半径", numberInput(m.radius, 1, 1, (v) => updateManual(m, { radius: v })), "px"),
       label("開始", numberInput(m.start.toFixed(1), 0.1, 0, (v) => updateManual(m, { start: v })), "秒"),
       label("終了", numberInput(m.end.toFixed(1), 0.1, 0.1, (v) => updateManual(m, { end: v })), "秒"),
-      button("今を開始", () => updateManual(m, { start: Math.floor(video.currentTime * 10) / 10 })),
-      button("今を終了", () => updateManual(m, { end: Math.ceil(video.currentTime * 10) / 10 })),
+      button("今を開始", () => updateManual(m, { start: frameStart() })),
+      button("今を終了", () => updateManual(m, { end: frameEnd() })),
       button("削除", () => {
         manuals = manuals.filter((x) => x !== m);
         if (focusManual === m.id) focusManual = null;
