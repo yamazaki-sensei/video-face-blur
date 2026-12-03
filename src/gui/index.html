@@ -110,6 +110,7 @@ aside .foot .hint { color: var(--muted); font-size: 12px; }
         <label><input type="checkbox" id="show-blur" checked> ぼかしを重ねて表示</label>
         <label><input type="checkbox" id="show-dropped" checked> 外した場所を点線で表示</label>
         <span id="clock"></span>
+        <span>← → でコマ送り</span>
       </div>
       <canvas id="timeline"></canvas>
       <p class="controls">プレビューのぼかしは目安です。書き出す動画では、選んだ場所に本来のぼかしがかかります。</p>
@@ -389,6 +390,20 @@ if ("requestVideoFrameCallback" in HTMLVideoElement.prototype) {
   requestAnimationFrame(loop);
 }
 video.addEventListener("seeked", () => draw());
+
+// ← → で 1 フレームずつ送る。<video> の既定 (5 秒送り) より先に受け取って止める。
+// 時刻はフレームの頭より少し後ろにし、浮動小数の誤差で隣のフレームに丸まらないようにする
+addEventListener("keydown", (e) => {
+  if (!analysis || $("review").hidden || (e.key !== "ArrowLeft" && e.key !== "ArrowRight")) return;
+  if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+  if (e.target instanceof HTMLInputElement && e.target.type !== "checkbox") return;
+  if (e.target instanceof HTMLSelectElement) return;
+  e.preventDefault();
+  e.stopPropagation();
+  video.pause();
+  const frame = currentFrame(video.currentTime) + (e.key === "ArrowRight" ? 1 : -1);
+  video.currentTime = (Math.min(analysis.frames - 1, Math.max(0, frame)) + 0.1) / analysis.fps;
+}, true);
 addEventListener("resize", () => draw());
 $("show-blur").onchange = $("show-dropped").onchange = () => draw();
 
