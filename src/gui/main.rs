@@ -19,7 +19,9 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 
+use clap::ValueEnum;
 use face_blur::blur::expand_box;
+use face_blur::detector::{DetectorKind, DetectorOptions};
 use face_blur::pipeline::{Analysis, Interrupted, Options, analyze, render};
 use face_blur::review::{Track, build_tracks, kept_faces};
 use face_blur::video_io::{EncodeOptions, Encoder};
@@ -113,6 +115,7 @@ fn handle(mut req: Request, state: &Shared, port: u16) -> Result<()> {
         }
         (Method::Get, "/video") => return serve_video(req, state),
         (Method::Get, "/api/status") => Ok(status(state)),
+        (Method::Get, "/api/detectors") => Ok(detectors_json()),
         (Method::Get, "/api/analysis") => analysis_json(state),
         (Method::Post, "/api/pick") => pick_file(),
         (Method::Post, "/api/analyze") => read_json(&mut req).and_then(|body| start_analyze(state, &body)),
@@ -254,16 +257,77 @@ fn start_job(
     Ok(())
 }
 
+/// 画面で選べる検出器と、その名前・説明。CLI の --detector と同じもの (この OS で使えるものだけ)
+fn detector_choices() -> Vec<(DetectorKind, &'static str, &'static str)> {
+    let all = [
+        (
+            DetectorKind::Vision,
+            "Apple Vision",
+            "誤検出が少ない。画面の端で切れた顔や横顔を見逃すことがある",
+        ),
+        (
+            DetectorKind::Combined,
+            "Apple Vision + YuNet",
+            "Vision が見逃した顔を YuNet で補う。見逃しが減るが遅い",
+        ),
+        (
+            DetectorKind::Both,
+            "Apple Vision と YuNet の両方",
+            "両方が見つけた顔だけ。誤検出がいちばん少ないが、見逃しが増える",
+        ),
+        (DetectorKind::Yunet, "YuNet", "速いが、ハンドルなどの誤検出が多い"),
+        (
+            DetectorKind::Mediapipe,
+            "MediaPipe (BlazeFace)",
+            "Google の顔検出。遠くの小さい顔は苦手",
+        ),
+    ];
+    let mac_only = |k: DetectorKind| matches!(k, DetectorKind::Vision | DetectorKind::Combined | DetectorKind::Both);
+    all.into_iter()
+        .filter(|(k, _, _)| cfg!(target_os = "macos") || !mac_only(*k))
+        .collect()
+}
+
+/// CLI の --detector に渡す名前 (vision など)
+fn detector_name(kind: DetectorKind) -> String {
+    kind.to_possible_value()
+        .map(|v| v.get_name().to_owned())
+        .unwrap_or_default()
+}
+
+fn detectors_json() -> Value {
+    let choices: Vec<Value> = detector_choices()
+        .into_iter()
+        .map(|(k, label, hint)| json!({ "value": detector_name(k), "label": label, "hint": hint }))
+        .collect();
+    json!({ "default": detector_name(DetectorKind::default()), "choices": choices })
+}
+
 fn start_analyze(state: &Shared, body: &Value) -> Result<Value> {
     let input = PathBuf::from(body["path"].as_str().unwrap_or_default().trim());
     if !input.is_file() {
         bail!("ファイルがありません: {}", input.display());
     }
+    let kind = match body["detector"].as_str() {
+        Some(name) => DetectorKind::from_str(name, true).map_err(|_| anyhow!("知らない検出器です: {name}"))?,
+        None => DetectorKind::default(),
+    };
+    if !detector_choices().iter().any(|(k, _, _)| *k == kind) {
+        bail!("この OS では使えない検出器です: {}", detector_name(kind));
+    }
     let shared = state.clone();
     let path = input.clone();
     start_job(state, Phase::Analyzing, input, move |progress, cancel| {
         shared.lock().unwrap().analysis = None;
-        let opts = Options::default();
+        let opts = Options {
+            detector: DetectorOptions {
+                kind,
+                score_threshold: kind.default_threshold(),
+                detect_width: kind.default_detect_width(),
+                ..DetectorOptions::default()
+            },
+            ..Options::default()
+        };
         let analysis = analyze(&path, &opts, Some(progress), cancel)?;
         let tracks = build_tracks(&analysis.faces, 2 * analysis.hold as u64 + 1);
         shared.lock().unwrap().analysis = Some(Arc::new((analysis, tracks)));
