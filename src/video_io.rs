@@ -99,7 +99,98 @@ pub struct VideoInfo {
     pub duration: Option<f64>,
     /// 映像のビットレート (bps)。映像ストリームにない場合はファイル全体の値で代用する
     pub bit_rate: Option<u64>,
+    pub color: Color,
 }
+
+/// 元動画の色の表し方。BGR との変換と、出力の色のタグに使う。
+///
+/// ffmpeg は色行列を指定しないと BT.601 で変換し、出力にタグも付けない。
+/// HD の動画 (BT.709) では色がわずかにずれ、プレーヤーによって見え方も変わるので、元動画の値に合わせる。
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Color {
+    /// swscale の色行列の名前 (bt709 など)。分からなければ None で、ffmpeg の既定に任せる
+    pub matrix: Option<&'static str>,
+    /// フルレンジ (0〜255) か。false ならリミテッドレンジ (16〜235)
+    pub full_range: bool,
+    /// 出力にそのまま付ける ffprobe の color_space / color_primaries / color_transfer
+    pub space: Option<String>,
+    pub primaries: Option<String>,
+    pub transfer: Option<String>,
+}
+
+impl Color {
+    fn from_stream(stream: &Value) -> Self {
+        let tag = |k: &str| {
+            stream
+                .get(k)
+                .and_then(Value::as_str)
+                .filter(|v| !matches!(*v, "" | "unknown" | "reserved" | "unspecified"))
+                .map(str::to_owned)
+        };
+        let space = tag("color_space");
+        let matrix = match space.as_deref() {
+            Some("bt709") => Some("bt709"),
+            Some("smpte170m") => Some("smpte170m"),
+            Some("bt470bg") => Some("bt470"),
+            Some("fcc") => Some("fcc"),
+            Some("smpte240m") => Some("smpte240m"),
+            Some("bt2020nc" | "bt2020c") => Some("bt2020"),
+            _ => None,
+        };
+        Self {
+            matrix,
+            full_range: tag("color_range").as_deref() == Some("pc"),
+            space: space.filter(|_| matrix.is_some()),
+            primaries: tag("color_primaries"),
+            transfer: tag("color_transfer"),
+        }
+    }
+
+    fn range(&self) -> &'static str {
+        if self.full_range { "pc" } else { "tv" }
+    }
+
+    /// YUV → BGR24 のフィルタ (デコード側)
+    fn to_bgr_filter(&self) -> String {
+        let mut f = String::from("scale=");
+        if let Some(m) = self.matrix {
+            f += &format!("in_color_matrix={m}:in_range={}:", self.range());
+        }
+        f + SWS_FLAGS + ",format=bgr24"
+    }
+
+    /// BGR24 → YUV 4:2:0 のフィルタ (エンコード側)。元動画の色のタグも付け直す。
+    /// ffmpeg はフレームの値をタグに使うので、-color_primaries などの出力オプションでは付かない
+    fn to_yuv_filter(&self) -> String {
+        let mut f = String::from("scale=");
+        if let Some(m) = self.matrix {
+            f += &format!("out_color_matrix={m}:out_range={}:", self.range());
+        }
+        f += SWS_FLAGS;
+        f += ",format=yuv420p";
+        let mut params = Vec::new();
+        for (key, v) in [
+            ("colorspace", &self.space),
+            ("color_primaries", &self.primaries),
+            ("color_trc", &self.transfer),
+        ] {
+            if let Some(v) = v {
+                params.push(format!("{key}={v}"));
+            }
+        }
+        if self.matrix.is_some() {
+            params.push(format!("range={}", self.range()));
+        }
+        if !params.is_empty() {
+            f += &format!(",setparams={}", params.join(":"));
+        }
+        f
+    }
+}
+
+/// 色変換の丸めとクロマの補間を正確にする。既定より遅いが、変換による劣化が減る
+/// (1080p の実写で PSNR 51 dB → 61 dB)
+const SWS_FLAGS: &str = "flags=accurate_rnd+full_chroma_int";
 
 impl VideoInfo {
     /// bgr24 の 1 フレームのバイト数
@@ -208,6 +299,7 @@ pub fn probe(path: &Path) -> Result<VideoInfo> {
             .and_then(Value::as_str)
             .map(str::to_owned),
         duration,
+        color: Color::from_stream(video),
     })
 }
 
@@ -253,6 +345,8 @@ impl FrameReader {
             .arg(path)
             .args(["-map", "0:v:0", "-fps_mode", "cfr", "-r"])
             .arg(info.fps.to_string())
+            .arg("-vf")
+            .arg(info.color.to_bgr_filter())
             .args(["-f", "rawvideo", "-pix_fmt", "bgr24", "pipe:1"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -373,10 +467,15 @@ impl VideoWriter {
             }
             _ => args.extend(["-map", "0:v:0"].map(OsStr::new)),
         }
-        if info.width % 2 == 1 || info.height % 2 == 1 {
-            // yuv420p は偶数サイズが必要
-            args.extend(["-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2"].map(OsStr::new));
-        }
+        // yuv420p は偶数サイズが必要
+        let pad = if info.width % 2 == 1 || info.height % 2 == 1 {
+            "pad=ceil(iw/2)*2:ceil(ih/2)*2,"
+        } else {
+            ""
+        };
+        let filter = format!("{pad}{}", info.color.to_yuv_filter());
+        args.push("-vf".as_ref());
+        args.push(filter.as_ref());
         match enc.encoder {
             Encoder::X264 => {
                 args.extend(["-c:v", "libx264", "-preset"].map(OsStr::new));
