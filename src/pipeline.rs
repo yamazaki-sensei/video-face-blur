@@ -3,7 +3,7 @@
 //! デコード・検出とぼかし・エンコードを別スレッドで動かし、待ち時間を重ねる。
 //! フレームのバッファはスレッド間で使い回し、余計なコピーをしない。
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs::File;
 use std::io::BufWriter;
 use std::io::Write;
@@ -16,7 +16,7 @@ use std::time::Instant;
 use anyhow::{Result, anyhow, bail};
 
 use crate::blur::{BlurOptions, Blurrer};
-use crate::detector::{Detect, DetectorOptions, FaceBox, Frame, Source, create_detector};
+use crate::detector::{DetectorOptions, FaceBox, Frame, Source, create_detector};
 use crate::interval::TimeRange;
 use crate::video_io::{EncodeOptions, FrameReader, FrameSink, FrameSource, VideoInfo, VideoWriter, probe};
 
@@ -70,6 +70,9 @@ pub struct Interrupted;
 
 pub type Progress<'a> = &'a mut dyn FnMut(u64, Option<u64>);
 
+/// 顔を検出する関数。フレーム番号とフレームを受け取る
+pub type DetectFn<'a> = &'a mut dyn FnMut(u64, Frame<'_>) -> Result<Vec<FaceBox>>;
+
 /// input の顔をぼかして output (H.264 MP4) に書き出す。
 pub fn process_video(
     input: &Path,
@@ -78,32 +81,116 @@ pub fn process_video(
     progress: Option<Progress<'_>>,
     cancel: &AtomicBool,
 ) -> Result<Stats> {
-    if !input.is_file() {
-        bail!("入力ファイルがありません: {}", input.display());
-    }
-    if output.exists() && input.canonicalize()? == output.canonicalize()? {
-        bail!("入力と出力に同じファイルは指定できません");
-    }
-    let info = probe(input)?;
-    let ignore: Vec<Range<u64>> = opts.ignore.iter().map(|r| r.to_frames(info.fps.as_f64())).collect();
-    let inner = create_detector(info.width, info.height, &opts.detector)?;
-    let mut detector: Box<dyn Detect> = match &opts.detections_log {
+    let info = probe_input(input)?;
+    let mut detector = create_detector(info.width, info.height, &opts.detector)?;
+    match &opts.detections_log {
         Some(path) => {
             let file =
                 File::create(path).map_err(|e| anyhow!("検出結果の出力先を作れません: {}: {e}", path.display()))?;
-            let schedule = Schedule::new(opts.detect_every, ignore.clone());
-            Box::new(LoggingDetector {
-                inner,
-                out: BufWriter::new(file),
-                next: schedule.next_detect(0),
-                schedule,
-                fps: info.fps.as_f64(),
-            })
+            let mut out = BufWriter::new(file);
+            let fps = info.fps.as_f64();
+            let mut detect = |index: u64, frame: Frame<'_>| {
+                let faces = detector.detect(frame)?;
+                log_faces(&mut out, index, fps, &faces)?;
+                Ok(faces)
+            };
+            encode(input, output, info, opts, &mut detect, progress, cancel)
         }
-        None => inner,
-    };
-    let mut blurrer = Blurrer::new(opts.blur.clone());
+        None => encode(
+            input,
+            output,
+            info,
+            opts,
+            &mut |_, frame| detector.detect(frame),
+            progress,
+            cancel,
+        ),
+    }
+}
 
+/// 動画全体の顔を検出だけして、結果を返す(書き出さない)。GUI で取捨選択してから [`render`] に渡す。
+pub fn analyze(input: &Path, opts: &Options, progress: Option<Progress<'_>>, cancel: &AtomicBool) -> Result<Analysis> {
+    let info = probe_input(input)?;
+    let mut detector = create_detector(info.width, info.height, &opts.detector)?;
+    let mut faces = BTreeMap::new();
+    let reader = FrameReader::open(input, &info, opts.hw_decode)?;
+    let counts = run(
+        &info,
+        reader,
+        Discard,
+        &mut |index, frame| {
+            let found = detector.detect(frame)?;
+            if !found.is_empty() {
+                faces.insert(index, found.clone());
+            }
+            Ok(found)
+        },
+        &mut |_, _| {},
+        opts.hold_frames,
+        &schedule(opts, &info),
+        progress,
+        cancel,
+    )?;
+    Ok(Analysis {
+        info,
+        frames: counts.frames,
+        hold: opts.hold_frames.max(opts.detect_every.max(1) - 1),
+        faces,
+    })
+}
+
+/// [`analyze`] で見つけた顔のうち faces に残したものだけをぼかして書き出す。顔は検出し直さない。
+/// opts の検出の設定 (detect_every・hold_frames) は analyze のときと同じにすること。
+pub fn render(
+    input: &Path,
+    output: &Path,
+    opts: &Options,
+    faces: &BTreeMap<u64, Vec<FaceBox>>,
+    progress: Option<Progress<'_>>,
+    cancel: &AtomicBool,
+) -> Result<Stats> {
+    let info = probe_input(input)?;
+    let mut replay = |index: u64, _: Frame<'_>| Ok(faces.get(&index).cloned().unwrap_or_default());
+    encode(input, output, info, opts, &mut replay, progress, cancel)
+}
+
+/// [`analyze`] の結果
+#[derive(Debug, Clone)]
+pub struct Analysis {
+    pub info: VideoInfo,
+    /// 読み込んだフレーム数
+    pub frames: u64,
+    /// 実際に使った hold (detect_every に合わせて引き上げた後の値)
+    pub hold: usize,
+    /// 顔が見つかったフレームの番号と、そのフレームの顔
+    pub faces: BTreeMap<u64, Vec<FaceBox>>,
+}
+
+fn probe_input(input: &Path) -> Result<VideoInfo> {
+    if !input.is_file() {
+        bail!("入力ファイルがありません: {}", input.display());
+    }
+    probe(input)
+}
+
+fn schedule(opts: &Options, info: &VideoInfo) -> Schedule {
+    let ignore = opts.ignore.iter().map(|r| r.to_frames(info.fps.as_f64())).collect();
+    Schedule::new(opts.detect_every, ignore)
+}
+
+fn encode(
+    input: &Path,
+    output: &Path,
+    info: VideoInfo,
+    opts: &Options,
+    detect: DetectFn<'_>,
+    progress: Option<Progress<'_>>,
+    cancel: &AtomicBool,
+) -> Result<Stats> {
+    if output.exists() && input.canonicalize()? == output.canonicalize()? {
+        bail!("入力と出力に同じファイルは指定できません");
+    }
+    let mut blurrer = Blurrer::new(opts.blur.clone());
     let started = Instant::now();
     let reader = FrameReader::open(input, &info, opts.hw_decode)?;
     let audio = if opts.keep_audio { Some(input) } else { None };
@@ -113,10 +200,10 @@ pub fn process_video(
         &info,
         reader,
         writer,
-        detector.as_mut(),
+        detect,
         &mut |frame, boxes| blurrer.apply(frame, w, h, boxes),
         opts.hold_frames,
-        &Schedule::new(opts.detect_every, ignore),
+        &schedule(opts, &info),
         progress,
         cancel,
     )?;
@@ -127,6 +214,18 @@ pub fn process_video(
         blurred: counts.blurred,
         elapsed: started.elapsed().as_secs_f64(),
     })
+}
+
+/// 書き出さずに捨てる (解析だけするとき)
+struct Discard;
+
+impl FrameSink for Discard {
+    fn write_frame(&mut self, _: &[u8]) -> Result<()> {
+        Ok(())
+    }
+    fn finish(self) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// どのフレームで顔を検出し、どのフレームをぼかさないか
@@ -188,7 +287,7 @@ pub fn run<S: FrameSource + Send, W: FrameSink + Send>(
     info: &VideoInfo,
     source: S,
     sink: W,
-    detector: &mut dyn Detect,
+    detect: DetectFn<'_>,
     blur: &mut dyn FnMut(&mut [u8], &[FaceBox]),
     hold: usize,
     schedule: &Schedule,
@@ -262,11 +361,14 @@ pub fn run<S: FrameSource + Send, W: FrameSink + Send>(
                 }
                 let frame = msg?;
                 let dets = if schedule.detects(frames) {
-                    detector.detect(Frame {
-                        data: &frame,
-                        width: info.width,
-                        height: info.height,
-                    })?
+                    detect(
+                        frames,
+                        Frame {
+                            data: &frame,
+                            width: info.width,
+                            height: info.height,
+                        },
+                    )?
                 } else {
                     Vec::new()
                 };
@@ -308,46 +410,33 @@ pub fn run<S: FrameSource + Send, W: FrameSink + Send>(
     })
 }
 
-/// 検出結果を 1 フレーム 1 行の JSON で書き出す(しきい値などの調整用)。
-struct LoggingDetector<D: Detect, O: Write> {
-    inner: D,
-    out: O,
-    schedule: Schedule,
-    /// 次に detect が呼ばれるフレームの番号
-    next: u64,
-    fps: f64,
-}
-
-impl<D: Detect, O: Write> Detect for LoggingDetector<D, O> {
-    fn detect(&mut self, frame: Frame<'_>) -> Result<Vec<FaceBox>> {
-        let faces = self.inner.detect(frame)?;
-        let index = self.next;
-        self.next = self.schedule.next_detect(index + 1);
-        if !faces.is_empty() {
-            let round = |v: f32| (v * 10.0).round() / 10.0;
-            let faces: Vec<_> = faces
-                .iter()
-                .map(|f| {
-                    let mut v = serde_json::json!({
-                        "x": round(f.x), "y": round(f.y), "w": round(f.w), "h": round(f.h),
-                        "score": (f.score * 1000.0).round() / 1000.0,
-                        "source": f.source.name(),
-                    });
-                    if f.source == Source::YuNet {
-                        v["landmarks"] = serde_json::json!(f.landmarks.map(|[x, y]| [round(x), round(y)]));
-                    }
-                    v
-                })
-                .collect();
-            let line = serde_json::json!({
-                "frame": index,
-                "time": (index as f64 / self.fps * 100.0).round() / 100.0,
-                "faces": faces,
-            });
-            writeln!(self.out, "{line}")?;
-        }
-        Ok(faces)
+/// 検出結果を 1 フレーム 1 行の JSON で書き出す(しきい値などの調整用)。顔がなければ書かない
+fn log_faces(out: &mut impl Write, index: u64, fps: f64, faces: &[FaceBox]) -> Result<()> {
+    if faces.is_empty() {
+        return Ok(());
     }
+    let round = |v: f32| (v * 10.0).round() / 10.0;
+    let faces: Vec<_> = faces
+        .iter()
+        .map(|f| {
+            let mut v = serde_json::json!({
+                "x": round(f.x), "y": round(f.y), "w": round(f.w), "h": round(f.h),
+                "score": (f.score * 1000.0).round() / 1000.0,
+                "source": f.source.name(),
+            });
+            if f.source == Source::YuNet {
+                v["landmarks"] = serde_json::json!(f.landmarks.map(|[x, y]| [round(x), round(y)]));
+            }
+            v
+        })
+        .collect();
+    let line = serde_json::json!({
+        "frame": index,
+        "time": (index as f64 / fps * 100.0).round() / 100.0,
+        "faces": faces,
+    });
+    writeln!(out, "{line}")?;
+    Ok(())
 }
 
 fn read_loop<S: FrameSource>(
@@ -417,6 +506,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use super::*;
+    use crate::detector::Detect;
     use crate::video_io::Rate;
 
     const W: u32 = 8;
@@ -501,6 +591,7 @@ mod tests {
             audio_codec: None,
             duration: None,
             bit_rate: None,
+            color: Default::default(),
         };
         let written = Arc::new(Mutex::new(Vec::new()));
         let mut det = FakeDetector {
@@ -512,7 +603,7 @@ mod tests {
             &info,
             FakeSource { next: 0, n },
             FakeSink(written.clone()),
-            &mut det,
+            &mut |_, f| det.detect(f),
             &mut |frame, boxes| {
                 blurred_at.insert(frame[0], boxes.len());
             },

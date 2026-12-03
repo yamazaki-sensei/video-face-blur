@@ -1,0 +1,466 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>face-blur</title>
+<style>
+:root {
+  --bg: #f6f6f4; --panel: #ffffff; --text: #1d1d1f; --muted: #6e6e73; --line: #e2e2de;
+  --accent: #0a66d8; --accent-text: #fff; --drop: #c4372c; --soft: #eef3fb;
+  color-scheme: light dark;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #18181a; --panel: #222225; --text: #f2f2f2; --muted: #a0a0a6; --line: #36363a;
+          --accent: #4b93ff; --accent-text: #fff; --drop: #ff6b5e; --soft: #1f2a3a; }
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; background: var(--bg); color: var(--text);
+       font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Hiragino Sans", "Noto Sans JP", sans-serif; }
+header { display: flex; gap: 8px; align-items: center; padding: 12px 16px; background: var(--panel);
+         border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+header h1 { font-size: 15px; margin: 0 8px 0 0; }
+#path { flex: 1; min-width: 200px; padding: 7px 10px; border: 1px solid var(--line); border-radius: 6px;
+        background: var(--bg); color: var(--text); font: inherit; }
+.picker { display: flex; gap: 6px; align-items: center; color: var(--muted); }
+.picker select { font: inherit; padding: 6px; border-radius: 6px; border: 1px solid var(--line);
+                 background: var(--bg); color: var(--text); }
+button { font: inherit; padding: 7px 14px; border-radius: 6px; border: 1px solid var(--line);
+         background: var(--panel); color: var(--text); cursor: pointer; }
+button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-text); font-weight: 600; }
+button:disabled { opacity: .45; cursor: default; }
+main { padding: 16px; }
+.notice { max-width: 640px; margin: 48px auto; text-align: center; color: var(--muted); }
+.notice h2 { color: var(--text); font-size: 18px; }
+.bar { height: 8px; background: var(--line); border-radius: 4px; overflow: hidden; margin: 12px 0; }
+.bar > div { height: 100%; width: 0; background: var(--accent); transition: width .3s; }
+.error { color: var(--drop); white-space: pre-wrap; text-align: left; }
+#review { display: grid; grid-template-columns: minmax(0, 1fr) 360px; gap: 16px; align-items: start; }
+@media (max-width: 900px) { #review { grid-template-columns: 1fr; } }
+.stage { position: relative; width: 100%; background: #000; border-radius: 8px; overflow: hidden; }
+.stage video { position: absolute; inset: 0; width: 100%; height: 100%; }
+#overlay { position: absolute; inset: 0; pointer-events: none; }
+.region { position: absolute; border-radius: 50%; }
+.region.keep { backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px); }
+.region.outline { box-shadow: 0 0 0 2px var(--accent); }
+.region.drop { border: 2px dashed var(--drop); }
+.region.focus { box-shadow: 0 0 0 3px #ffd60a !important; }
+.controls { display: flex; gap: 12px; align-items: center; margin: 10px 0; flex-wrap: wrap; color: var(--muted); }
+.controls label { display: flex; gap: 6px; align-items: center; cursor: pointer; }
+#timeline { width: 100%; height: 34px; display: block; cursor: pointer; border-radius: 6px; background: var(--panel);
+            border: 1px solid var(--line); }
+aside { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; display: flex; flex-direction: column;
+        max-height: calc(100vh - 96px); position: sticky; top: 16px; }
+aside .head { padding: 12px; border-bottom: 1px solid var(--line); }
+aside .head .row { display: flex; gap: 6px; margin-top: 8px; }
+aside .head button { padding: 4px 10px; font-size: 13px; }
+#tracks { overflow-y: auto; flex: 1; padding: 6px; }
+.track { display: grid; grid-template-columns: 22px 96px 1fr; gap: 10px; align-items: center; padding: 6px;
+         border-radius: 6px; cursor: pointer; }
+.track:hover { background: var(--soft); }
+.track.active { background: var(--soft); outline: 2px solid var(--accent); }
+.track input { width: 18px; height: 18px; margin: 0; cursor: pointer; }
+.track canvas { width: 96px; height: 72px; border-radius: 4px; background: var(--line); display: block; }
+.track.off canvas { opacity: .5; }
+.track .time { font-variant-numeric: tabular-nums; font-weight: 600; }
+.track .sub { color: var(--muted); font-size: 12px; }
+.track.off .time { color: var(--muted); text-decoration: line-through; }
+aside .foot { padding: 12px; border-top: 1px solid var(--line); display: grid; gap: 8px; }
+aside .foot select { font: inherit; padding: 6px; border-radius: 6px; border: 1px solid var(--line);
+                     background: var(--bg); color: var(--text); }
+aside .foot .hint { color: var(--muted); font-size: 12px; }
+.empty { color: var(--muted); padding: 24px 12px; text-align: center; }
+</style>
+</head>
+<body>
+<header>
+  <h1>face-blur</h1>
+  <input id="path" placeholder="動画ファイルのパス" spellcheck="false">
+  <button id="pick">動画を選ぶ…</button>
+  <label class="picker">検出器
+    <select id="detector"></select>
+  </label>
+  <button id="analyze" class="primary">解析する</button>
+</header>
+<main>
+  <section id="welcome" class="notice">
+    <h2>顔をぼかす動画を選んでください</h2>
+    <p>動画全体の顔を検出したあと、ぼかす場所を一覧から選んで書き出せます。<br>
+       書き出しは元の動画から 1 回だけエンコードします。</p>
+    <p id="detector-hint"></p>
+  </section>
+  <section id="busy" class="notice" hidden>
+    <h2 id="busy-title"></h2>
+    <div class="bar"><div id="busy-bar"></div></div>
+    <p id="busy-text"></p>
+    <button id="cancel">中止</button>
+  </section>
+  <section id="failed" class="notice" hidden>
+    <h2>エラーが発生しました</h2>
+    <p id="failed-text" class="error"></p>
+  </section>
+  <section id="review" hidden>
+    <div>
+      <div class="stage" id="stage">
+        <video id="video" controls preload="auto" playsinline></video>
+        <div id="overlay"></div>
+      </div>
+      <div class="controls">
+        <label><input type="checkbox" id="show-blur" checked> ぼかしを重ねて表示</label>
+        <label><input type="checkbox" id="show-dropped" checked> 外した場所を点線で表示</label>
+        <span id="clock"></span>
+        <span>← → でコマ送り</span>
+      </div>
+      <canvas id="timeline"></canvas>
+      <p class="controls">プレビューのぼかしは目安です。書き出す動画では、選んだ場所に本来のぼかしがかかります。</p>
+    </div>
+    <aside>
+      <div class="head">
+        <strong id="summary"></strong>
+        <div class="row">
+          <button id="all-on">すべてぼかす</button>
+          <button id="all-off">すべて外す</button>
+        </div>
+      </div>
+      <div id="tracks"></div>
+      <div class="foot">
+        <select id="quality">
+          <option value="high">画質優先 (ファイルは元の数倍になります)</option>
+          <option value="compact">元の動画と同じくらいのサイズ</option>
+        </select>
+        <button id="render" class="primary">選んだ場所をぼかして書き出す</button>
+        <div id="done" class="hint" hidden></div>
+      </div>
+    </aside>
+  </section>
+</main>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const video = $("video");
+let analysis = null;        // /api/analysis の結果
+let keep = new Set();       // ぼかすトラックの id
+let focusId = null;         // 一覧で選んでいるトラック
+let lastPhase = null;
+let videoLoadedFor = null;
+
+async function api(path, body) {
+  const res = await fetch(path, body === undefined ? {} : {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || res.statusText);
+  return data;
+}
+
+function fmtTime(sec) {
+  const m = Math.floor(sec / 60), s = sec - m * 60;
+  const h = Math.floor(m / 60);
+  const ss = s.toFixed(1).padStart(4, "0");
+  return h ? `${h}:${String(m % 60).padStart(2, "0")}:${ss}` : `${m}:${ss}`;
+}
+
+function show(section) {
+  for (const id of ["welcome", "busy", "failed", "review"]) $(id).hidden = id !== section;
+}
+
+// ---- 進み具合 ----
+async function poll() {
+  let s;
+  try { s = await api("/api/status"); } catch { setTimeout(poll, 1000); return; }
+  const busy = s.phase === "analyzing" || s.phase === "rendering";
+  $("analyze").disabled = $("pick").disabled = $("render").disabled = $("detector").disabled = busy;
+  if (s.input && !$("path").value) $("path").value = s.input;
+  if (busy) {
+    show("busy");
+    $("busy-title").textContent = s.phase === "analyzing" ? "動画全体の顔を検出しています" : "選んだ場所をぼかして書き出しています";
+    const pct = s.total ? Math.min(100, s.done * 100 / s.total) : 0;
+    $("busy-bar").style.width = pct + "%";
+    $("busy-text").textContent = progressText(s, pct);
+  } else if (s.phase === "error") {
+    show("failed");
+    $("failed-text").textContent = s.detail;
+  } else if (s.phase === "ready" || s.phase === "done") {
+    if (lastPhase !== s.phase || !analysis) await enterReview(s);
+  } else {
+    show("welcome");
+  }
+  lastPhase = s.phase;
+  setTimeout(poll, busy ? 300 : 1000);
+}
+
+// CLI と同じく、始めてからの平均の速さで残り時間を見積もる
+function progressText(s, pct) {
+  const fps = s.elapsed > 0 ? s.done / s.elapsed : 0;
+  const parts = [s.total ? `${s.done} / ${s.total} フレーム (${pct.toFixed(1)}%)` : `${s.done} フレーム`];
+  if (fps > 0) {
+    parts.push(`${fps.toFixed(1)} fps`);
+    if (s.total) parts.push(`残り ${fmtRemaining(Math.max(0, s.total - s.done) / fps)}`);
+  }
+  return parts.join("  ・  ");
+}
+
+// mm:ss。1 時間を超えても分で数える (75:03 など)
+function fmtRemaining(sec) {
+  const total = Math.ceil(sec);
+  return `${String(Math.floor(total / 60)).padStart(2, "0")}:${String(total % 60).padStart(2, "0")}`;
+}
+
+async function enterReview(s) {
+  if (!analysis || lastPhase === "analyzing") {
+    analysis = await api("/api/analysis");
+    keep = new Set(analysis.tracks.map((t) => t.id));
+    focusId = null;
+    buildList();
+  }
+  if (videoLoadedFor !== s.input) {
+    videoLoadedFor = s.input;
+    video.src = "/video?" + encodeURIComponent(s.input);
+    $("stage").style.aspectRatio = `${analysis.width} / ${analysis.height}`;
+    makeThumbnails();
+  }
+  const done = $("done");
+  done.hidden = s.phase !== "done";
+  if (s.phase === "done") {
+    done.innerHTML = "";
+    done.append("書き出しました: ", Object.assign(document.createElement("code"), { textContent: s.detail }), " ");
+    const reveal = Object.assign(document.createElement("button"), { textContent: "Finder で表示" });
+    reveal.onclick = () => api("/api/reveal", {}).catch((e) => alert(e.message));
+    done.append(reveal);
+  }
+  show("review");
+  updateSummary();
+  draw();
+}
+
+// ---- 一覧 ----
+function trackRange(t) {
+  const { hold, frames, fps } = analysis;
+  const start = Math.max(0, t.first - hold), end = Math.min(frames - 1, t.last + hold);
+  return { start, end, startSec: start / fps, endSec: (end + 1) / fps };
+}
+
+function buildList() {
+  const list = $("tracks");
+  list.innerHTML = "";
+  if (!analysis.tracks.length) {
+    list.innerHTML = '<div class="empty">顔は見つかりませんでした</div>';
+  }
+  for (const t of analysis.tracks) {
+    const r = trackRange(t);
+    const row = document.createElement("div");
+    row.className = "track";
+    row.dataset.id = t.id;
+    const check = Object.assign(document.createElement("input"), { type: "checkbox", checked: true, title: "ぼかす" });
+    check.onclick = (e) => { e.stopPropagation(); setKeep(t.id, check.checked); };
+    const canvas = Object.assign(document.createElement("canvas"), { width: 192, height: 144 });
+    const info = document.createElement("div");
+    info.innerHTML = `<div class="time">${fmtTime(r.startSec)} – ${fmtTime(r.endSec)}</div>
+      <div class="sub">${(r.endSec - r.startSec).toFixed(1)} 秒・検出 ${t.faces.length} フレーム</div>`;
+    row.append(check, canvas, info);
+    row.onclick = () => focusTrack(t.id, true);
+    list.append(row);
+  }
+}
+
+function setKeep(id, on) {
+  on ? keep.add(id) : keep.delete(id);
+  const row = document.querySelector(`.track[data-id="${id}"]`);
+  row.classList.toggle("off", !on);
+  row.querySelector("input").checked = on;
+  updateSummary();
+  draw();
+}
+
+function updateSummary() {
+  const n = analysis.tracks.length;
+  $("summary").textContent = n ? `ぼかす場所: ${n} か所中 ${keep.size} か所` : "ぼかす場所はありません";
+}
+
+function focusTrack(id, seek) {
+  focusId = id;
+  document.querySelectorAll(".track").forEach((el) => el.classList.toggle("active", Number(el.dataset.id) === id));
+  if (seek) {
+    const r = trackRange(analysis.tracks[id]);
+    // その場面の頭で止めておく。再生は利用者が始める
+    video.pause();
+    video.currentTime = r.startSec + 0.001;
+  }
+  draw();
+}
+
+// サムネイルは元の映像 (ぼかし前) の顔の周り。誤検出かどうかを見分けやすくする
+async function makeThumbnails() {
+  const v = document.createElement("video");
+  v.muted = true; v.preload = "auto"; v.src = video.src;
+  await new Promise((ok) => v.addEventListener("loadeddata", ok, { once: true }));
+  for (const t of analysis.tracks) {
+    const b = t.best;
+    v.currentTime = (b.frame + 0.5) / analysis.fps;
+    await new Promise((ok) => v.addEventListener("seeked", ok, { once: true }));
+    const canvas = document.querySelector(`.track[data-id="${t.id}"] canvas`);
+    if (!canvas) continue;
+    // 顔の 2.2 倍の範囲を 4:3 で切り出す
+    let cw = Math.max(b.w, b.h * 4 / 3) * 2.2, ch = cw * 3 / 4;
+    const cx = b.x + b.w / 2, cy = b.y + b.h / 2;
+    const ctx = canvas.getContext("2d");
+    ctx.drawImage(v, cx - cw / 2, cy - ch / 2, cw, ch, 0, 0, canvas.width, canvas.height);
+    const s = canvas.width / cw;
+    ctx.strokeStyle = "#ffd60a"; ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.ellipse(canvas.width / 2, canvas.height / 2, b.w * s / 2 * 1.25, b.h * s / 2 * 1.25, 0, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+  v.removeAttribute("src"); v.load();
+}
+
+// ---- プレビュー ----
+// フレーム i では、前後 hold フレームで検出した顔をまとめてぼかす (書き出しと同じ規則)
+function regionsAt(frame) {
+  const out = [];
+  const { hold } = analysis;
+  for (const t of analysis.tracks) {
+    if (frame < t.first - hold || frame > t.last + hold) continue;
+    const faces = t.faces;
+    let lo = 0, hi = faces.length;
+    while (lo < hi) { const mid = (lo + hi) >> 1; faces[mid][0] < frame - hold ? lo = mid + 1 : hi = mid; }
+    for (let i = lo; i < faces.length && faces[i][0] <= frame + hold; i++) out.push([t.id, faces[i]]);
+  }
+  return out;
+}
+
+function currentFrame(time) {
+  return Math.min(analysis.frames - 1, Math.max(0, Math.round(time * analysis.fps)));
+}
+
+function draw(mediaTime) {
+  if (!analysis) return;
+  const time = mediaTime ?? video.currentTime;
+  const frame = currentFrame(time);
+  const scale = $("stage").clientWidth / analysis.width;
+  const showBlur = $("show-blur").checked, showDropped = $("show-dropped").checked;
+  const overlay = $("overlay");
+  const html = [];
+  for (const [id, [, x, y, w, h]] of regionsAt(frame)) {
+    const kept = keep.has(id);
+    if (!kept && !showDropped && id !== focusId) continue;
+    const cls = ["region", kept ? (showBlur ? "keep" : "outline") : "drop"];
+    if (id === focusId) cls.push("focus");
+    html.push(`<div class="${cls.join(" ")}" style="left:${x * scale}px;top:${y * scale}px;width:${w * scale}px;height:${h * scale}px"></div>`);
+  }
+  overlay.innerHTML = html.join("");
+  $("clock").textContent = `${fmtTime(time)} (フレーム ${frame})`;
+  drawTimeline(time);
+}
+
+function drawTimeline(time) {
+  const c = $("timeline"), dpr = devicePixelRatio || 1;
+  const w = c.clientWidth, h = c.clientHeight;
+  if (c.width !== w * dpr) { c.width = w * dpr; c.height = h * dpr; }
+  const ctx = c.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+  const css = getComputedStyle(document.documentElement);
+  const total = analysis.frames / analysis.fps;
+  for (const t of analysis.tracks) {
+    const r = trackRange(t);
+    const x0 = r.startSec / total * w, x1 = Math.max(x0 + 2, r.endSec / total * w);
+    ctx.fillStyle = css.getPropertyValue(keep.has(t.id) ? "--accent" : "--drop").trim();
+    ctx.globalAlpha = keep.has(t.id) ? 0.85 : 0.5;
+    const top = t.id === focusId ? 4 : 9;
+    ctx.fillRect(x0, top, x1 - x0, h - top * 2);
+  }
+  ctx.globalAlpha = 1;
+  ctx.fillStyle = css.getPropertyValue("--text").trim();
+  ctx.fillRect(time / total * w - 1, 0, 2, h);
+}
+
+$("timeline").addEventListener("click", (e) => {
+  if (!analysis) return;
+  const rect = e.currentTarget.getBoundingClientRect();
+  video.currentTime = (e.clientX - rect.left) / rect.width * analysis.frames / analysis.fps;
+});
+
+if ("requestVideoFrameCallback" in HTMLVideoElement.prototype) {
+  const onFrame = (_, meta) => { draw(meta.mediaTime); video.requestVideoFrameCallback(onFrame); };
+  video.requestVideoFrameCallback(onFrame);
+} else {
+  const loop = () => { draw(); requestAnimationFrame(loop); };
+  requestAnimationFrame(loop);
+}
+video.addEventListener("seeked", () => draw());
+
+// ← → で 1 フレームずつ送る。<video> の既定 (5 秒送り) より先に受け取って止める。
+// 時刻はフレームの頭より少し後ろにし、浮動小数の誤差で隣のフレームに丸まらないようにする
+addEventListener("keydown", (e) => {
+  if (!analysis || $("review").hidden || (e.key !== "ArrowLeft" && e.key !== "ArrowRight")) return;
+  if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+  if (e.target instanceof HTMLInputElement && e.target.type !== "checkbox") return;
+  if (e.target instanceof HTMLSelectElement) return;
+  e.preventDefault();
+  e.stopPropagation();
+  video.pause();
+  const frame = currentFrame(video.currentTime) + (e.key === "ArrowRight" ? 1 : -1);
+  video.currentTime = (Math.min(analysis.frames - 1, Math.max(0, frame)) + 0.1) / analysis.fps;
+}, true);
+addEventListener("resize", () => draw());
+$("show-blur").onchange = $("show-dropped").onchange = () => draw();
+
+// ---- 操作 ----
+$("pick").onclick = async () => {
+  try {
+    const { path } = await api("/api/pick", {});
+    if (path) { $("path").value = path; startAnalyze(); }
+  } catch (e) { alert(e.message); }
+};
+$("analyze").onclick = () => startAnalyze();
+
+// 検出器の一覧はサーバーが返す (この OS で使えるものだけ)。前回選んだものを覚えておく
+async function loadDetectors() {
+  const { default: fallback, choices } = await api("/api/detectors");
+  const select = $("detector");
+  for (const c of choices) select.append(new Option(c.label, c.value));
+  let saved = null;
+  try { saved = localStorage.getItem("detector"); } catch {}
+  select.value = choices.some((c) => c.value === saved) ? saved : fallback;
+  const hint = () => {
+    const c = choices.find((c) => c.value === select.value);
+    $("detector-hint").textContent = c ? `${c.label}: ${c.hint}` : "";
+    select.title = c ? c.hint : "";
+  };
+  select.onchange = () => {
+    try { localStorage.setItem("detector", select.value); } catch {}
+    hint();
+  };
+  hint();
+}
+loadDetectors().catch((e) => console.error(e));
+$("path").addEventListener("keydown", (e) => { if (e.key === "Enter") startAnalyze(); });
+
+async function startAnalyze() {
+  const path = $("path").value.trim();
+  if (!path) return;
+  try {
+    analysis = null;
+    videoLoadedFor = null;
+    video.removeAttribute("src"); video.load();
+    await api("/api/analyze", { path, detector: $("detector").value });
+    lastPhase = "analyzing";
+  } catch (e) { alert(e.message); }
+}
+
+$("cancel").onclick = () => api("/api/cancel", {});
+$("all-on").onclick = () => analysis.tracks.forEach((t) => setKeep(t.id, true));
+$("all-off").onclick = () => analysis.tracks.forEach((t) => setKeep(t.id, false));
+$("render").onclick = async () => {
+  video.pause();
+  try {
+    await api("/api/render", { keep: [...keep], quality: $("quality").value });
+  } catch (e) { alert(e.message); }
+};
+
+poll();
+</script>
+</body>
+</html>
