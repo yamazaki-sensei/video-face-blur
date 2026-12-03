@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
@@ -22,11 +22,17 @@ use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 use clap::ValueEnum;
 use face_blur::blur::{ManualBlur, expand_box};
 use face_blur::detector::{DetectorKind, DetectorOptions};
-use face_blur::pipeline::{Analysis, Interrupted, Options, analyze, render};
+use face_blur::pipeline::{Analysis, Interrupted, Options, Partial, analyze, render};
 use face_blur::review::{Track, build_tracks, kept_faces};
-use face_blur::video_io::{EncodeOptions, Encoder};
+use face_blur::video_io::{EncodeOptions, Encoder, probe};
+
+mod cache;
+
+use cache::{Cache, Saved};
 
 const PAGE: &str = include_str!("index.html");
+/// 解析の途中経過を保存する間隔 (秒)
+const CHECKPOINT_SECS: u64 = 30;
 
 /// 今やっていること。画面は /api/status でこれを読んで表示を切り替える
 #[derive(Debug, Clone, Default)]
@@ -50,6 +56,12 @@ struct State {
     /// 今の処理を始めた時刻 (fps と残り時間の計算に使う)
     started: Option<Instant>,
     analysis: Option<Arc<(Analysis, Vec<Track>)>>,
+    /// 今の動画の解析結果と選択の保存先
+    cache: Option<Cache>,
+    /// 前回の続きから解析しているなら、そのフレーム番号 (それより前は読み飛ばす)
+    resumed_from: u64,
+    /// 解析を飛ばして保存した結果を使ったか
+    from_cache: bool,
     cancel: Arc<AtomicBool>,
 }
 
@@ -126,6 +138,7 @@ fn handle(mut req: Request, state: &Shared, port: u16) -> Result<()> {
             Ok(json!({}))
         }
         (Method::Post, "/api/reveal") => reveal(state),
+        (Method::Post, "/api/selection") => read_json(&mut req).and_then(|body| save_selection(state, &body)),
         _ => return Ok(req.respond(Response::empty(404))?),
     };
     let (code, body) = match result {
@@ -184,17 +197,18 @@ fn status(state: &Shared) -> Value {
         "done": s.progress.0,
         "total": s.progress.1,
         "elapsed": s.started.map(|t| t.elapsed().as_secs_f64()),
+        "resumed_from": s.resumed_from,
+        "from_cache": s.from_cache,
     })
 }
 
 /// 解析結果をトラックの一覧にして返す。矩形は実際にぼかす範囲 (padding で広げた後)
 fn analysis_json(state: &Shared) -> Result<Value> {
-    let analysis = state
-        .lock()
-        .unwrap()
-        .analysis
-        .clone()
-        .ok_or_else(|| anyhow!("まだ解析していません"))?;
+    let (analysis, cache) = {
+        let s = state.lock().unwrap();
+        (s.analysis.clone(), s.cache.clone())
+    };
+    let analysis = analysis.ok_or_else(|| anyhow!("まだ解析していません"))?;
     let (a, tracks) = analysis.as_ref();
     let padding = Options::default().blur.padding;
     let (w, h) = (a.info.width, a.info.height);
@@ -225,6 +239,7 @@ fn analysis_json(state: &Shared) -> Result<Value> {
         "frames": a.frames,
         "hold": a.hold,
         "tracks": tracks,
+        "selection": cache.and_then(|c| c.load_selection()),
     }))
 }
 
@@ -244,12 +259,20 @@ fn start_job(
         s.input = Some(input);
         s.progress = (0, None);
         s.started = Some(Instant::now());
+        s.resumed_from = 0;
         s.cancel = Arc::new(AtomicBool::new(false));
         s.cancel.clone()
     };
     let state = state.clone();
     std::thread::spawn(move || {
-        let mut progress = |done, total| state.lock().unwrap().progress = (done, total);
+        let mut progress = |done, total| {
+            let mut s = state.lock().unwrap();
+            // 読み飛ばしが終わったところから測り直し、速さと残り時間に読み飛ばしの分を含めない
+            if s.resumed_from > 0 && s.progress.0 <= s.resumed_from && done > s.resumed_from {
+                s.started = Some(Instant::now());
+            }
+            s.progress = (done, total);
+        };
         let result = job(&mut progress, &cancel);
         let mut s = state.lock().unwrap();
         s.phase = match result {
@@ -336,24 +359,93 @@ fn start_analyze(state: &Shared, body: &Value) -> Result<Value> {
     if !detector_choices().iter().any(|(k, _, _)| *k == kind) {
         bail!("この OS では使えない検出器です: {}", detector_name(kind));
     }
+    let opts = Options {
+        detector: DetectorOptions {
+            kind,
+            score_threshold: kind.default_threshold(),
+            detect_width: kind.default_detect_width(),
+            ..DetectorOptions::default()
+        },
+        ..Options::default()
+    };
+    // 結果を左右する設定がすべて同じときだけ、保存した結果を使う
+    let settings = format!(
+        "{:?} every={} hold={}",
+        opts.detector, opts.detect_every, opts.hold_frames
+    );
+    let cache = Cache::new(&input, &detector_name(kind), settings)?;
+    if body["force"].as_bool() == Some(true) {
+        cache.clear();
+    }
+    let saved = cache.load();
+    let resumed_from = match &saved {
+        Some(Saved::Partial(p)) => p.next_frame,
+        _ => 0,
+    };
     let shared = state.clone();
     let path = input.clone();
     start_job(state, Phase::Analyzing, input, move |progress, cancel| {
-        shared.lock().unwrap().analysis = None;
-        let opts = Options {
-            detector: DetectorOptions {
-                kind,
-                score_threshold: kind.default_threshold(),
-                detect_width: kind.default_detect_width(),
-                ..DetectorOptions::default()
+        {
+            let mut s = shared.lock().unwrap();
+            s.analysis = None;
+            s.cache = Some(cache.clone());
+            s.resumed_from = resumed_from;
+            s.from_cache = matches!(saved, Some(Saved::Complete { .. }));
+        }
+        let analysis = match saved {
+            Some(Saved::Complete { frames, faces }) => Analysis {
+                info: probe(&path)?,
+                frames,
+                hold: opts.hold_frames.max(opts.detect_every.max(1) - 1),
+                faces,
             },
-            ..Options::default()
+            saved => {
+                let resume = match saved {
+                    Some(Saved::Partial(p)) => p,
+                    _ => Partial::default(),
+                };
+                let analysis = analyze(&path, &opts, resume, &mut checkpointer(&cache), Some(progress), cancel)?;
+                if let Err(e) = cache.save_complete(analysis.frames, &analysis.faces) {
+                    eprintln!("解析結果を保存できませんでした: {e:#}");
+                }
+                analysis
+            }
         };
-        let analysis = analyze(&path, &opts, Some(progress), cancel)?;
         let tracks = build_tracks(&analysis.faces, 2 * analysis.hold as u64 + 1);
         shared.lock().unwrap().analysis = Some(Arc::new((analysis, tracks)));
         Ok(Phase::Ready)
     })?;
+    Ok(json!({}))
+}
+
+/// 途中経過を CHECKPOINT_SECS 秒ごと (FACE_BLUR_CHECKPOINT_SECS で変えられる) と、中断したときに保存する。
+/// 保存に失敗しても解析は続ける
+fn checkpointer(cache: &Cache) -> impl FnMut(&Partial, bool) -> Result<()> + '_ {
+    let every = std::env::var("FACE_BLUR_CHECKPOINT_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .map_or(Duration::from_secs(CHECKPOINT_SECS), Duration::from_secs_f64);
+    let mut last = Instant::now();
+    move |partial, finishing| {
+        if finishing || last.elapsed() >= every {
+            last = Instant::now();
+            if let Err(e) = cache.save_partial(partial) {
+                eprintln!("途中経過を保存できませんでした: {e:#}");
+            }
+        }
+        Ok(())
+    }
+}
+
+/// 確認画面での選択を保存する。次に同じ動画を開いたときに戻す
+fn save_selection(state: &Shared, body: &Value) -> Result<Value> {
+    let cache = state
+        .lock()
+        .unwrap()
+        .cache
+        .clone()
+        .ok_or_else(|| anyhow!("まだ解析していません"))?;
+    cache.save_selection(body)?;
     Ok(json!({}))
 }
 

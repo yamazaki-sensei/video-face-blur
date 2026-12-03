@@ -114,21 +114,49 @@ pub fn process_video(
     }
 }
 
+/// 途中までの解析結果。next_frame より前のフレームは検出が済んでいる
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Partial {
+    pub next_frame: u64,
+    /// 顔が見つかったフレームの番号と、そのフレームの顔
+    pub faces: BTreeMap<u64, Vec<FaceBox>>,
+}
+
+/// 途中経過を受け取る関数。検出するたびに (途中経過, false) で呼ぶので、保存するかは呼び出し側が決める。
+/// 中断やエラーで終わるときは最後に (途中経過, true) で呼ぶ
+pub type CheckpointFn<'a> = &'a mut dyn FnMut(&Partial, bool) -> Result<()>;
+
 /// 動画全体の顔を検出だけして、結果を返す(書き出さない)。GUI で取捨選択してから [`render`] に渡す。
-pub fn analyze(input: &Path, opts: &Options, progress: Option<Progress<'_>>, cancel: &AtomicBool) -> Result<Analysis> {
+///
+/// resume の next_frame より前のフレームは検出せず、resume の結果を使う (中断した解析の続き)。
+/// 先頭からデコードし直すのは、シークするとフレームの番号が 1 つずれることがあるため。デコードは検出よりずっと速い
+pub fn analyze(
+    input: &Path,
+    opts: &Options,
+    resume: Partial,
+    checkpoint: CheckpointFn<'_>,
+    progress: Option<Progress<'_>>,
+    cancel: &AtomicBool,
+) -> Result<Analysis> {
     let info = probe_input(input)?;
     let mut detector = create_detector(info.width, info.height, &opts.detector)?;
-    let mut faces = BTreeMap::new();
+    let resume_from = resume.next_frame;
+    let mut state = resume;
     let reader = FrameReader::open(input, &info, opts.hw_decode)?;
-    let counts = run(
+    let result = run(
         &info,
         reader,
         Discard,
         &mut |index, frame| {
+            if index < resume_from {
+                return Ok(state.faces.get(&index).cloned().unwrap_or_default());
+            }
             let found = detector.detect(frame)?;
             if !found.is_empty() {
-                faces.insert(index, found.clone());
+                state.faces.insert(index, found.clone());
             }
+            state.next_frame = index + 1;
+            checkpoint(&state, false)?;
             Ok(found)
         },
         &mut |_, _, boxes| !boxes.is_empty(),
@@ -136,12 +164,19 @@ pub fn analyze(input: &Path, opts: &Options, progress: Option<Progress<'_>>, can
         &schedule(opts, &info),
         progress,
         cancel,
-    )?;
+    );
+    let counts = match result {
+        Ok(counts) => counts,
+        Err(e) => {
+            let _ = checkpoint(&state, true);
+            return Err(e);
+        }
+    };
     Ok(Analysis {
         info,
         frames: counts.frames,
         hold: opts.hold_frames.max(opts.detect_every.max(1) - 1),
-        faces,
+        faces: state.faces,
     })
 }
 

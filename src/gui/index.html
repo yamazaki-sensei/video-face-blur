@@ -26,6 +26,8 @@ header h1 { font-size: 15px; margin: 0 8px 0 0; }
 .picker { display: flex; gap: 6px; align-items: center; color: var(--muted); }
 .picker select { font: inherit; padding: 6px; border-radius: 6px; border: 1px solid var(--line);
                  background: var(--bg); color: var(--text); }
+.cache-note { color: var(--muted); font-size: 12px; margin-top: 6px; }
+.cache-note button { padding: 2px 8px; font-size: 12px; }
 .build { color: var(--muted); font-size: 12px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; white-space: nowrap; }
 .build .dirty { color: var(--drop); }
 button { font: inherit; padding: 7px 14px; border-radius: 6px; border: 1px solid var(--line);
@@ -150,6 +152,9 @@ aside .foot .hint { color: var(--muted); font-size: 12px; }
     <aside>
       <div class="head">
         <strong id="summary"></strong>
+        <div id="cache-note" class="cache-note" hidden>
+          <span id="cache-text"></span> <button id="reanalyze">解析し直す</button>
+        </div>
         <div class="row">
           <button id="all-on">すべてぼかす</button>
           <button id="all-off">すべて外す</button>
@@ -210,7 +215,8 @@ async function poll() {
   if (s.input && !$("path").value) $("path").value = s.input;
   if (busy) {
     show("busy");
-    $("busy-title").textContent = s.phase === "analyzing" ? "動画全体の顔を検出しています" : "選んだ場所をぼかして書き出しています";
+    $("busy-title").textContent = s.phase === "rendering" ? "選んだ場所をぼかして書き出しています"
+      : s.resumed_from > 0 ? "前回の続きから顔を検出しています" : "動画全体の顔を検出しています";
     const pct = s.total ? Math.min(100, s.done * 100 / s.total) : 0;
     $("busy-bar").style.width = pct + "%";
     $("busy-text").textContent = progressText(s, pct);
@@ -228,7 +234,12 @@ async function poll() {
 
 // CLI と同じく、始めてからの平均の速さで残り時間を見積もる
 function progressText(s, pct) {
-  const fps = s.elapsed > 0 ? s.done / s.elapsed : 0;
+  // 前回の続きなら、済んだところまではデコードして読み飛ばすだけ。速さはその後から測る
+  if (s.resumed_from > 0 && s.done <= s.resumed_from) {
+    return `前回解析したところ (${s.resumed_from} フレーム目) まで読み飛ばしています  ・  ${s.done} / ${s.resumed_from}`;
+  }
+  const base = s.resumed_from > 0 ? s.resumed_from : 0;
+  const fps = s.elapsed > 0 ? (s.done - base) / s.elapsed : 0;
   const parts = [s.total ? `${s.done} / ${s.total} フレーム (${pct.toFixed(1)}%)` : `${s.done} フレーム`];
   if (fps > 0) {
     parts.push(`${fps.toFixed(1)} fps`);
@@ -246,12 +257,20 @@ function fmtRemaining(sec) {
 async function enterReview(s) {
   if (!analysis || lastPhase === "analyzing") {
     analysis = await api("/api/analysis");
-    keep = new Set(analysis.tracks.map((t) => t.id));
-    manuals = [];
+    // 前に同じ動画で選んだ内容があれば戻す
+    const sel = analysis.selection;
+    const ids = new Set(analysis.tracks.map((t) => t.id));
+    keep = sel?.keep ? new Set(sel.keep.filter((id) => ids.has(id))) : ids;
+    manuals = (sel?.manual ?? []).map((m) => ({ ...m, id: nextManualId++ }));
     focusManual = null;
     buildManualList();
     focusId = null;
     buildList();
+    const notes = [];
+    if (s.from_cache) notes.push("解析済みの結果を使っています。");
+    if (sel) notes.push("前回の選択を戻しました。");
+    $("cache-text").textContent = notes.join("");
+    $("cache-note").hidden = notes.length === 0;
   }
   if (videoLoadedFor !== s.input) {
     videoLoadedFor = s.input;
@@ -289,9 +308,9 @@ function buildList() {
   for (const t of analysis.tracks) {
     const r = trackRange(t);
     const row = document.createElement("div");
-    row.className = "track";
+    row.className = "track" + (keep.has(t.id) ? "" : " off");
     row.dataset.id = t.id;
-    const check = Object.assign(document.createElement("input"), { type: "checkbox", checked: true, title: "ぼかす" });
+    const check = Object.assign(document.createElement("input"), { type: "checkbox", checked: keep.has(t.id), title: "ぼかす" });
     check.onclick = (e) => { e.stopPropagation(); setKeep(t.id, check.checked); };
     const canvas = Object.assign(document.createElement("canvas"), { width: 192, height: 144 });
     const info = document.createElement("div");
@@ -308,6 +327,7 @@ function setKeep(id, on) {
   const row = document.querySelector(`.track[data-id="${id}"]`);
   row.classList.toggle("off", !on);
   row.querySelector("input").checked = on;
+  saveSelectionSoon();
   updateSummary();
   draw();
 }
@@ -467,6 +487,19 @@ $("pick").onclick = async () => {
   } catch (e) { alert(e.message); }
 };
 $("analyze").onclick = () => startAnalyze();
+$("reanalyze").onclick = () => {
+  if (confirm("保存してある解析結果と選択を捨てて、最初から解析し直しますか?")) startAnalyze(true);
+};
+
+// 選択 (外したトラックと手動のぼかし) は変えるたびに少し待ってから保存する。中断しても次に戻せる
+let saveTimer = null;
+function saveSelectionSoon() {
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(() => {
+    const manual = manuals.map(({ x, y, radius, start, end }) => ({ x, y, radius, start, end }));
+    api("/api/selection", { keep: [...keep], manual }).catch((e) => console.error(e));
+  }, 500);
+}
 
 // 検出器の一覧はサーバーが返す (この OS で使えるものだけ)。前回選んだものを覚えておく
 async function loadDetectors() {
@@ -498,14 +531,14 @@ api("/api/version").then((v) => {
 }).catch((e) => console.error(e));
 $("path").addEventListener("keydown", (e) => { if (e.key === "Enter") startAnalyze(); });
 
-async function startAnalyze() {
+async function startAnalyze(force = false) {
   const path = $("path").value.trim();
   if (!path) return;
   try {
     analysis = null;
     videoLoadedFor = null;
     video.removeAttribute("src"); video.load();
-    await api("/api/analyze", { path, detector: $("detector").value });
+    await api("/api/analyze", { path, detector: $("detector").value, force });
     lastPhase = "analyzing";
   } catch (e) { alert(e.message); }
 }
@@ -584,6 +617,7 @@ function updateManual(m, patch) {
 }
 
 function buildManualList() {
+  saveSelectionSoon();
   const list = $("manual-list");
   list.innerHTML = "";
   manuals.sort((a, b) => a.start - b.start || a.id - b.id);

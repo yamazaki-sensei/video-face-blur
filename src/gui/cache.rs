@@ -1,0 +1,271 @@
+//! 解析結果の保存。途中で止まった解析を続きから再開し、解析済みの動画は解析を飛ばすために使う。
+//!
+//! 動画は「先頭 8 MiB の FNV-1a ハッシュ + ファイルの大きさ」で見分ける (1080p で先頭の 5 秒ほど)。
+//! ファイル名やパスが変わっても、中身が同じなら同じ動画とみなす。
+//! 保存先は macOS では ~/Library/Caches/face-blur/analysis、それ以外では ~/.cache/face-blur/analysis
+//! (FACE_BLUR_CACHE_DIR で変えられる)。
+
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, anyhow};
+use serde_json::{Value, json};
+
+use face_blur::detector::{FaceBox, Source};
+use face_blur::pipeline::Partial;
+
+/// ハッシュをとる先頭の大きさ
+const HEAD_BYTES: usize = 8 << 20;
+/// 保存形式が変わったら上げる
+const FORMAT: u64 = 1;
+
+/// 保存してあった解析結果
+#[derive(Debug, Clone, PartialEq)]
+pub enum Saved {
+    /// 途中まで (next_frame より前は検出済み)
+    Partial(Partial),
+    /// 最後まで。frames は読み込んだフレーム数
+    Complete {
+        frames: u64,
+        faces: BTreeMap<u64, Vec<FaceBox>>,
+    },
+}
+
+/// 1 つの動画と解析の設定に対応する保存先
+#[derive(Debug, Clone)]
+pub struct Cache {
+    path: PathBuf,
+    /// 検出の設定。保存したときと違えば、保存した結果は使わない
+    settings: String,
+}
+
+impl Cache {
+    pub fn new(input: &Path, detector: &str, settings: String) -> Result<Self> {
+        let dir = cache_dir()?.join("analysis");
+        Ok(Self {
+            path: dir.join(format!("{}-{detector}.json", video_key(input)?)),
+            settings,
+        })
+    }
+
+    fn selection_path(&self) -> PathBuf {
+        self.path.with_extension("selection.json")
+    }
+
+    /// 保存した結果。なければ、または設定や形式が違えば None
+    pub fn load(&self) -> Option<Saved> {
+        let v: Value = serde_json::from_slice(&std::fs::read(&self.path).ok()?).ok()?;
+        if v["format"].as_u64() != Some(FORMAT) || v["settings"].as_str() != Some(&self.settings) {
+            return None;
+        }
+        let faces = parse_faces(&v["faces"])?;
+        Some(match v["frames"].as_u64() {
+            Some(frames) => Saved::Complete { frames, faces },
+            None => Saved::Partial(Partial {
+                next_frame: v["next_frame"].as_u64()?,
+                faces,
+            }),
+        })
+    }
+
+    pub fn save_partial(&self, p: &Partial) -> Result<()> {
+        self.write(json!({
+            "format": FORMAT,
+            "settings": self.settings,
+            "next_frame": p.next_frame,
+            "frames": null,
+            "faces": faces_json(&p.faces),
+        }))
+    }
+
+    pub fn save_complete(&self, frames: u64, faces: &BTreeMap<u64, Vec<FaceBox>>) -> Result<()> {
+        self.write(json!({
+            "format": FORMAT,
+            "settings": self.settings,
+            "frames": frames,
+            "faces": faces_json(faces),
+        }))
+    }
+
+    /// 確認画面での選択 (外したトラックと手動のぼかし)。形は画面が決める
+    pub fn load_selection(&self) -> Option<Value> {
+        serde_json::from_slice(&std::fs::read(self.selection_path()).ok()?).ok()
+    }
+
+    pub fn save_selection(&self, selection: &Value) -> Result<()> {
+        write_atomic(&self.selection_path(), selection.to_string().as_bytes())
+    }
+
+    /// 解析し直すときに、前の結果と選択を消す
+    pub fn clear(&self) {
+        let _ = std::fs::remove_file(&self.path);
+        let _ = std::fs::remove_file(self.selection_path());
+    }
+
+    fn write(&self, v: Value) -> Result<()> {
+        write_atomic(&self.path, v.to_string().as_bytes())
+    }
+}
+
+/// 一時ファイルに書いてから置き換える。書いている途中で止まっても、前に保存した内容が壊れない
+fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).with_context(|| format!("保存先を作れません: {}", dir.display()))?;
+    }
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, data).with_context(|| format!("保存できません: {}", tmp.display()))?;
+    std::fs::rename(&tmp, path).with_context(|| format!("保存できません: {}", path.display()))?;
+    Ok(())
+}
+
+fn cache_dir() -> Result<PathBuf> {
+    if let Some(dir) = std::env::var_os("FACE_BLUR_CACHE_DIR") {
+        return Ok(PathBuf::from(dir));
+    }
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let base = if cfg!(target_os = "macos") {
+        home.map(|h| h.join("Library/Caches"))
+    } else {
+        std::env::var_os("XDG_CACHE_HOME")
+            .map(PathBuf::from)
+            .or_else(|| home.map(|h| h.join(".cache")))
+    };
+    Ok(base
+        .ok_or_else(|| anyhow!("保存先が分かりません (HOME がありません)"))?
+        .join("face-blur"))
+}
+
+/// 先頭 HEAD_BYTES の FNV-1a (64 bit) とファイルの大きさ
+fn video_key(input: &Path) -> Result<String> {
+    let mut file = File::open(input).with_context(|| format!("{}", input.display()))?;
+    let size = file.metadata()?.len();
+    let mut head = Vec::with_capacity(HEAD_BYTES);
+    file.by_ref().take(HEAD_BYTES as u64).read_to_end(&mut head)?;
+    Ok(format!("{:016x}-{size}", fnv1a(&head)))
+}
+
+fn fnv1a(data: &[u8]) -> u64 {
+    data.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| {
+        (h ^ b as u64).wrapping_mul(0x100_0000_01b3)
+    })
+}
+
+fn source_from(name: &str) -> Option<Source> {
+    [Source::YuNet, Source::Vision, Source::MediaPipe, Source::Manual]
+        .into_iter()
+        .find(|s| s.name() == name)
+}
+
+/// [[frame, [[x, y, w, h, score, source], ...]], ...]。ぼかしに使わない特徴点は保存しない
+fn faces_json(faces: &BTreeMap<u64, Vec<FaceBox>>) -> Value {
+    faces
+        .iter()
+        .map(|(frame, boxes)| {
+            let boxes: Vec<Value> = boxes
+                .iter()
+                .map(|b| json!([b.x, b.y, b.w, b.h, b.score, b.source.name()]))
+                .collect();
+            json!([frame, boxes])
+        })
+        .collect()
+}
+
+fn parse_faces(v: &Value) -> Option<BTreeMap<u64, Vec<FaceBox>>> {
+    v.as_array()?
+        .iter()
+        .map(|entry| {
+            let frame = entry.get(0)?.as_u64()?;
+            let boxes = entry
+                .get(1)?
+                .as_array()?
+                .iter()
+                .map(|b| {
+                    let n = |i: usize| b.get(i)?.as_f64().map(|v| v as f32);
+                    Some(FaceBox {
+                        x: n(0)?,
+                        y: n(1)?,
+                        w: n(2)?,
+                        h: n(3)?,
+                        score: n(4)?,
+                        source: source_from(b.get(5)?.as_str()?)?,
+                        ..Default::default()
+                    })
+                })
+                .collect::<Option<Vec<_>>>()?;
+            Some((frame, boxes))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cache_in(dir: &Path, settings: &str) -> Cache {
+        Cache {
+            path: dir.join("v-vision.json"),
+            settings: settings.into(),
+        }
+    }
+
+    fn face(x: f32) -> FaceBox {
+        FaceBox {
+            x,
+            y: 2.5,
+            w: 30.0,
+            h: 40.0,
+            score: 0.75,
+            source: Source::Vision,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn partial_then_complete_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = cache_in(dir.path(), "a");
+        assert_eq!(cache.load(), None);
+        let faces = BTreeMap::from([(3, vec![face(1.0), face(9.5)]), (7, vec![face(4.0)])]);
+        let p = Partial {
+            next_frame: 8,
+            faces: faces.clone(),
+        };
+        cache.save_partial(&p).unwrap();
+        assert_eq!(cache.load(), Some(Saved::Partial(p)));
+        cache.save_complete(20, &faces).unwrap();
+        assert_eq!(cache.load(), Some(Saved::Complete { frames: 20, faces }));
+    }
+
+    #[test]
+    fn other_settings_do_not_reuse_results() {
+        let dir = tempfile::tempdir().unwrap();
+        cache_in(dir.path(), "a").save_complete(1, &BTreeMap::new()).unwrap();
+        assert_eq!(cache_in(dir.path(), "b").load(), None);
+    }
+
+    #[test]
+    fn key_depends_on_head_and_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, data: &[u8]| {
+            let p = dir.path().join(name);
+            std::fs::write(&p, data).unwrap();
+            p
+        };
+        let mut big = vec![7u8; HEAD_BYTES + 100];
+        let a = video_key(&write("a.mp4", &big)).unwrap();
+        assert_eq!(
+            a,
+            video_key(&write("copy.mp4", &big)).unwrap(),
+            "名前が違っても同じ動画"
+        );
+        big[HEAD_BYTES + 50] = 8; // 先頭より後ろだけが違う (大きさは同じ) なら見分けない
+        assert_eq!(a, video_key(&write("tail.mp4", &big)).unwrap());
+        big[10] = 8;
+        assert_ne!(a, video_key(&write("head.mp4", &big)).unwrap());
+        big.push(0);
+        big[10] = 7;
+        assert_ne!(a, video_key(&write("longer.mp4", &big)).unwrap());
+    }
+}
