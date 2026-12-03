@@ -393,3 +393,47 @@ fn cli_end_to_end() {
     assert!(stderr.contains("ぼかさない区間: 0:00.5-0:01, 0:01.5-"), "{stderr}");
     assert!(stderr.contains("ぼかした区間: なし"), "顔のない動画: {stderr}");
 }
+
+/// 途中まで解析した結果から再開すると、済んだフレームは検出し直さずに前の結果を使い、続きから最後まで検出する
+#[test]
+fn analyze_resumes_from_checkpoint() {
+    use std::collections::BTreeMap;
+
+    use face_blur::detector::FaceBox;
+    use face_blur::pipeline::{Partial, analyze};
+
+    if !has_ffmpeg() {
+        return;
+    }
+    // 合成動画に顔はないので、30 フレーム目までの「顔」は前回の結果からしか来ない
+    let earlier = FaceBox {
+        x: 100.0,
+        y: 100.0,
+        w: 50.0,
+        h: 60.0,
+        score: 0.9,
+        ..Default::default()
+    };
+    let resume = Partial {
+        next_frame: 30,
+        faces: BTreeMap::from([(5, vec![earlier]), (29, vec![earlier])]),
+    };
+    let mut checkpoints = Vec::new();
+    let analysis = analyze(
+        sample_1080p(),
+        &fast(),
+        resume,
+        &mut |p, last| {
+            checkpoints.push((p.next_frame, last));
+            Ok(())
+        },
+        None,
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert_eq!(analysis.frames, 60);
+    assert_eq!(analysis.faces.keys().copied().collect::<Vec<_>>(), vec![5, 29]);
+    let firsts: Vec<u64> = checkpoints.iter().map(|c| c.0).collect();
+    assert_eq!(firsts, (31..=60).collect::<Vec<u64>>(), "検出は 30 フレーム目から");
+    assert!(checkpoints.iter().all(|c| !c.1));
+}

@@ -52,6 +52,8 @@ pub enum Source {
     YuNet,
     Vision,
     MediaPipe,
+    /// 利用者が画面で指定したぼかし (検出ではない)。padding で広げない
+    Manual,
 }
 
 impl Source {
@@ -60,6 +62,7 @@ impl Source {
             Source::YuNet => "yunet",
             Source::Vision => "vision",
             Source::MediaPipe => "mediapipe",
+            Source::Manual => "manual",
         }
     }
 }

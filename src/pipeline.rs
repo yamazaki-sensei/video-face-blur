@@ -15,7 +15,7 @@ use std::time::Instant;
 
 use anyhow::{Result, anyhow, bail};
 
-use crate::blur::{BlurOptions, Blurrer};
+use crate::blur::{BlurOptions, Blurrer, ManualBlur};
 use crate::detector::{DetectorOptions, FaceBox, Frame, Source, create_detector};
 use crate::interval::TimeRange;
 use crate::video_io::{EncodeOptions, FrameReader, FrameSink, FrameSource, VideoInfo, VideoWriter, probe};
@@ -35,6 +35,8 @@ pub struct Options {
     pub detections_log: Option<PathBuf>,
     /// 顔を検出してもぼかさない区間
     pub ignore: Vec<TimeRange>,
+    /// 検出とは別に、利用者が指定した時間だけぼかす円 (前後のフレームには広げない)
+    pub manual: Vec<ManualBlur>,
 }
 
 impl Default for Options {
@@ -49,6 +51,7 @@ impl Default for Options {
             hw_decode: true,
             detections_log: None,
             ignore: Vec::new(),
+            manual: Vec::new(),
         }
     }
 }
@@ -69,6 +72,9 @@ pub struct Stats {
 pub struct Interrupted;
 
 pub type Progress<'a> = &'a mut dyn FnMut(u64, Option<u64>);
+
+/// フレームにぼかしをかける関数。フレーム番号・フレーム・前後 hold フレームで見つかった顔を受け取り、ぼかしたら true を返す
+pub type BlurFn<'a> = &'a mut dyn FnMut(u64, &mut [u8], &[FaceBox]) -> bool;
 
 /// 顔を検出する関数。フレーム番号とフレームを受け取る
 pub type DetectFn<'a> = &'a mut dyn FnMut(u64, Frame<'_>) -> Result<Vec<FaceBox>>;
@@ -108,34 +114,69 @@ pub fn process_video(
     }
 }
 
+/// 途中までの解析結果。next_frame より前のフレームは検出が済んでいる
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Partial {
+    pub next_frame: u64,
+    /// 顔が見つかったフレームの番号と、そのフレームの顔
+    pub faces: BTreeMap<u64, Vec<FaceBox>>,
+}
+
+/// 途中経過を受け取る関数。検出するたびに (途中経過, false) で呼ぶので、保存するかは呼び出し側が決める。
+/// 中断やエラーで終わるときは最後に (途中経過, true) で呼ぶ
+pub type CheckpointFn<'a> = &'a mut dyn FnMut(&Partial, bool) -> Result<()>;
+
 /// 動画全体の顔を検出だけして、結果を返す(書き出さない)。GUI で取捨選択してから [`render`] に渡す。
-pub fn analyze(input: &Path, opts: &Options, progress: Option<Progress<'_>>, cancel: &AtomicBool) -> Result<Analysis> {
+///
+/// resume の next_frame より前のフレームは検出せず、resume の結果を使う (中断した解析の続き)。
+/// 先頭からデコードし直すのは、シークするとフレームの番号が 1 つずれることがあるため。デコードは検出よりずっと速い
+pub fn analyze(
+    input: &Path,
+    opts: &Options,
+    resume: Partial,
+    checkpoint: CheckpointFn<'_>,
+    progress: Option<Progress<'_>>,
+    cancel: &AtomicBool,
+) -> Result<Analysis> {
     let info = probe_input(input)?;
     let mut detector = create_detector(info.width, info.height, &opts.detector)?;
-    let mut faces = BTreeMap::new();
+    let resume_from = resume.next_frame;
+    let mut state = resume;
     let reader = FrameReader::open(input, &info, opts.hw_decode)?;
-    let counts = run(
+    let result = run(
         &info,
         reader,
         Discard,
         &mut |index, frame| {
+            if index < resume_from {
+                return Ok(state.faces.get(&index).cloned().unwrap_or_default());
+            }
             let found = detector.detect(frame)?;
             if !found.is_empty() {
-                faces.insert(index, found.clone());
+                state.faces.insert(index, found.clone());
             }
+            state.next_frame = index + 1;
+            checkpoint(&state, false)?;
             Ok(found)
         },
-        &mut |_, _| {},
+        &mut |_, _, boxes| !boxes.is_empty(),
         opts.hold_frames,
         &schedule(opts, &info),
         progress,
         cancel,
-    )?;
+    );
+    let counts = match result {
+        Ok(counts) => counts,
+        Err(e) => {
+            let _ = checkpoint(&state, true);
+            return Err(e);
+        }
+    };
     Ok(Analysis {
         info,
         frames: counts.frames,
         hold: opts.hold_frames.max(opts.detect_every.max(1) - 1),
-        faces,
+        faces: state.faces,
     })
 }
 
@@ -196,12 +237,25 @@ fn encode(
     let audio = if opts.keep_audio { Some(input) } else { None };
     let writer = VideoWriter::create(output, &info, audio, &opts.encode)?;
     let (w, h) = (info.width, info.height);
+    let fps = info.fps.as_f64();
+    let manual: Vec<(Range<u64>, FaceBox)> = opts.manual.iter().map(|m| (m.frames(fps), m.face_box())).collect();
     let counts = run(
         &info,
         reader,
         writer,
         detect,
-        &mut |frame, boxes| blurrer.apply(frame, w, h, boxes),
+        &mut |index, frame, boxes| {
+            let manual: Vec<FaceBox> = manual
+                .iter()
+                .filter(|(frames, _)| frames.contains(&index))
+                .map(|(_, b)| *b)
+                .collect();
+            if boxes.is_empty() && manual.is_empty() {
+                return false;
+            }
+            blurrer.apply(frame, w, h, &[boxes, &manual].concat());
+            true
+        },
         opts.hold_frames,
         &schedule(opts, &info),
         progress,
@@ -288,7 +342,7 @@ pub fn run<S: FrameSource + Send, W: FrameSink + Send>(
     source: S,
     sink: W,
     detect: DetectFn<'_>,
-    blur: &mut dyn FnMut(&mut [u8], &[FaceBox]),
+    blur: BlurFn<'_>,
     hold: usize,
     schedule: &Schedule,
     mut progress: Option<Progress<'_>>,
@@ -339,12 +393,11 @@ pub fn run<S: FrameSource + Send, W: FrameSink + Send>(
                         boxes.extend_from_slice(dets);
                     }
                 }
-                if !boxes.is_empty() && !schedule.ignored(index) {
+                if !schedule.ignored(index) && blur(index, &mut frame, &boxes) {
                     match blurred.last_mut() {
                         Some(r) if r.end == index => r.end += 1,
                         _ => blurred.push(index..index + 1),
                     }
-                    blur(&mut frame, &boxes);
                 }
                 out_tx.send(frame).map_err(|_| anyhow!("書き出しが止まりました"))?;
                 // 今後参照されない古い検出結果を捨てる
@@ -604,8 +657,12 @@ mod tests {
             FakeSource { next: 0, n },
             FakeSink(written.clone()),
             &mut |_, f| det.detect(f),
-            &mut |frame, boxes| {
+            &mut |_, frame, boxes| {
+                if boxes.is_empty() {
+                    return false;
+                }
                 blurred_at.insert(frame[0], boxes.len());
+                true
             },
             hold,
             &Schedule::new(every, ignore),

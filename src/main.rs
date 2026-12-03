@@ -215,6 +215,7 @@ fn main() -> ExitCode {
         hw_decode: !args.no_hw_decode,
         detections_log: args.dump_detections.clone(),
         ignore: args.ignore.clone(),
+        manual: Vec::new(),
     };
 
     if let Some(parent) = output.parent().filter(|p| !p.as_os_str().is_empty())
