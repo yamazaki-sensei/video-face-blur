@@ -16,7 +16,7 @@ use std::time::Instant;
 use anyhow::{Result, anyhow, bail};
 
 use crate::blur::{BlurOptions, Blurrer, ManualBlur};
-use crate::detector::{DetectorOptions, FaceBox, Frame, Source, create_detector};
+use crate::detector::{Detect, DetectorOptions, FaceBox, Frame, Source, create_detector};
 use crate::interval::TimeRange;
 use crate::video_io::{EncodeOptions, FrameReader, FrameSink, FrameSource, VideoInfo, VideoWriter, probe};
 
@@ -139,7 +139,22 @@ pub fn analyze(
     cancel: &AtomicBool,
 ) -> Result<Analysis> {
     let info = probe_input(input)?;
-    let mut detector = create_detector(info.width, info.height, &opts.detector)?;
+    let detector = create_detector(info.width, info.height, &opts.detector)?;
+    analyze_with(input, info, detector, opts, resume, checkpoint, progress, cancel)
+}
+
+/// [`analyze`] を、opts.detector の代わりに渡した検出器で行う (GUI で、お手本の画像に似た場所だけを探すときなど)
+#[allow(clippy::too_many_arguments)]
+pub fn analyze_with(
+    input: &Path,
+    info: VideoInfo,
+    mut detector: Box<dyn Detect>,
+    opts: &Options,
+    resume: Partial,
+    checkpoint: CheckpointFn<'_>,
+    progress: Option<Progress<'_>>,
+    cancel: &AtomicBool,
+) -> Result<Analysis> {
     let resume_from = resume.next_frame;
     let mut state = resume;
     let reader = FrameReader::open(input, &info, opts.hw_decode)?;

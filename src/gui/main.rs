@@ -2,6 +2,7 @@
 //!
 //! 1. 動画を選ぶと、動画全体の顔を検出する (書き出しはまだしない)
 //! 2. 見つけた顔をトラック (同じ顔の続き) ごとに一覧にし、元動画の上にぼかしを重ねて確認できる
+//!    顔のほかにぼかしたい物 (スピードメーターなど) は、画面で枠に囲んでお手本にすると、動画全体から似た場所を探して一覧に加える
 //! 3. ぼかすトラックを選んで書き出す。元動画から 1 回だけエンコードするので、劣化はその 1 回分だけ
 //!
 //! 画面は 127.0.0.1 だけで待ち受けるローカルの HTTP サーバーが返す。
@@ -21,18 +22,24 @@ use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 
 use clap::ValueEnum;
 use face_blur::blur::{ManualBlur, expand_box};
-use face_blur::detector::{DetectorKind, DetectorOptions};
-use face_blur::pipeline::{Analysis, Interrupted, Options, Partial, analyze, render};
+use face_blur::detector::{DetectorKind, DetectorOptions, Source};
+use face_blur::pipeline::{Analysis, Interrupted, Options, Partial, analyze, analyze_with, render};
 use face_blur::review::{Track, build_tracks, kept_faces};
-use face_blur::video_io::{EncodeOptions, Encoder, probe};
+use face_blur::template::{Template, TemplateDetector};
+use face_blur::video_io::{EncodeOptions, Encoder, probe, require_ffmpeg};
 
 mod cache;
 
-use cache::{Cache, Saved};
+use cache::{Cache, Saved, SavedTemplate};
 
 const PAGE: &str = include_str!("index.html");
 /// 解析の途中経過を保存する間隔 (秒)
 const CHECKPOINT_SECS: u64 = 30;
+/// お手本で見つけた場所のトラックの番号は、お手本の番号 * これ + 順番。顔のトラックの番号 (0 から) と重ならないようにし、
+/// お手本を足したり消したりしても、ほかのトラックの番号 (保存した選択) が変わらないようにする
+const TEMPLATE_TRACK_BASE: usize = 1_000_000;
+/// お手本として切り出す範囲の最小の幅・高さ (px)
+const MIN_TEMPLATE_SIZE: u32 = 16;
 
 /// 今やっていること。画面は /api/status でこれを読んで表示を切り替える
 #[derive(Debug, Clone, Default)]
@@ -62,6 +69,10 @@ struct State {
     resumed_from: u64,
     /// 解析を飛ばして保存した結果を使ったか
     from_cache: bool,
+    /// 今の動画の、顔以外にぼかす物のお手本 (探し終えたもの)
+    templates: Vec<SavedTemplate>,
+    /// 動いている処理の種類 (faces: 顔の解析、template: お手本で探す、render: 書き出し)。画面の見出しに使う
+    task: &'static str,
     cancel: Arc<AtomicBool>,
 }
 
@@ -138,6 +149,8 @@ fn handle(mut req: Request, state: &Shared, port: u16) -> Result<()> {
             Ok(json!({}))
         }
         (Method::Post, "/api/reveal") => reveal(state),
+        (Method::Post, "/api/templates") => read_json(&mut req).and_then(|body| start_template(state, &body)),
+        (Method::Post, "/api/templates/delete") => read_json(&mut req).and_then(|body| delete_template(state, &body)),
         (Method::Post, "/api/selection") => read_json(&mut req).and_then(|body| save_selection(state, &body)),
         (Method::Get, "/api/caches") => cache::list().map(|list| json!({ "caches": list })),
         (Method::Post, "/api/caches/delete") => read_json(&mut req).and_then(|body| delete_cache(state, &body)),
@@ -201,14 +214,15 @@ fn status(state: &Shared) -> Value {
         "elapsed": s.started.map(|t| t.elapsed().as_secs_f64()),
         "resumed_from": s.resumed_from,
         "from_cache": s.from_cache,
+        "task": s.task,
     })
 }
 
 /// 解析結果をトラックの一覧にして返す。矩形は実際にぼかす範囲 (padding で広げた後)
 fn analysis_json(state: &Shared) -> Result<Value> {
-    let (analysis, cache) = {
+    let (analysis, cache, templates) = {
         let s = state.lock().unwrap();
-        (s.analysis.clone(), s.cache.clone())
+        (s.analysis.clone(), s.cache.clone(), s.templates.clone())
     };
     let analysis = analysis.ok_or_else(|| anyhow!("まだ解析していません"))?;
     let (a, tracks) = analysis.as_ref();
@@ -221,6 +235,7 @@ fn analysis_json(state: &Shared) -> Result<Value> {
                 .faces
                 .iter()
                 .filter_map(|(frame, b)| {
+                    let padding = if b.source == Source::Template { 0.0 } else { padding };
                     expand_box(b, padding, w, h).map(|(x0, y0, x1, y1)| json!([frame, x0, y0, x1 - x0, y1 - y0]))
                 })
                 .collect();
@@ -231,6 +246,18 @@ fn analysis_json(state: &Shared) -> Result<Value> {
                 "last": t.last(),
                 "best": { "frame": best_frame, "x": best.x, "y": best.y, "w": best.w, "h": best.h },
                 "faces": faces,
+                "template": (t.id >= TEMPLATE_TRACK_BASE).then_some(t.id / TEMPLATE_TRACK_BASE),
+            })
+        })
+        .collect();
+    let templates: Vec<Value> = templates
+        .iter()
+        .map(|t| {
+            json!({
+                "id": t.id,
+                "frame": t.frame,
+                "rect": t.rect,
+                "found": t.faces.as_ref().map_or(0, |f| f.len()),
             })
         })
         .collect();
@@ -241,6 +268,7 @@ fn analysis_json(state: &Shared) -> Result<Value> {
         "frames": a.frames,
         "hold": a.hold,
         "tracks": tracks,
+        "templates": templates,
         "selection": cache.and_then(|c| c.load_selection()),
     }))
 }
@@ -249,6 +277,7 @@ fn analysis_json(state: &Shared) -> Result<Value> {
 fn start_job(
     state: &Shared,
     phase: Phase,
+    task: &'static str,
     input: PathBuf,
     job: impl FnOnce(&mut dyn FnMut(u64, Option<u64>), &AtomicBool) -> Result<Phase> + Send + 'static,
 ) -> Result<()> {
@@ -258,6 +287,7 @@ fn start_job(
             bail!("処理中です。終わるか中止してからやり直してください");
         }
         s.phase = phase;
+        s.task = task;
         s.input = Some(input);
         s.progress = (0, None);
         s.started = Some(Instant::now());
@@ -386,10 +416,11 @@ fn start_analyze(state: &Shared, body: &Value) -> Result<Value> {
     };
     let shared = state.clone();
     let path = input.clone();
-    start_job(state, Phase::Analyzing, input, move |progress, cancel| {
+    start_job(state, Phase::Analyzing, "faces", input, move |progress, cancel| {
         {
             let mut s = shared.lock().unwrap();
             s.analysis = None;
+            s.templates = Vec::new();
             s.cache = Some(cache.clone());
             s.resumed_from = resumed_from;
             s.from_cache = matches!(saved, Some(Saved::Complete { .. }));
@@ -413,10 +444,154 @@ fn start_analyze(state: &Shared, body: &Value) -> Result<Value> {
                 analysis
             }
         };
-        let tracks = build_tracks(&analysis.faces, 2 * analysis.hold as u64 + 1);
-        shared.lock().unwrap().analysis = Some(Arc::new((analysis, tracks)));
+        // 探し終えていないお手本 (途中で止めたもの) は使わない
+        let templates: Vec<SavedTemplate> = cache.templates().into_iter().filter(|t| t.faces.is_some()).collect();
+        let tracks = all_tracks(&analysis, &templates);
+        let mut s = shared.lock().unwrap();
+        s.templates = templates;
+        s.analysis = Some(Arc::new((analysis, tracks)));
         Ok(Phase::Ready)
     })?;
+    Ok(json!({}))
+}
+
+/// 顔のトラックと、お手本ごとに見つけた場所のトラック (番号は TEMPLATE_TRACK_BASE を参照)
+fn all_tracks(analysis: &Analysis, templates: &[SavedTemplate]) -> Vec<Track> {
+    let gap = 2 * analysis.hold as u64 + 1;
+    let mut tracks = build_tracks(&analysis.faces, gap);
+    for t in templates {
+        let Some(faces) = &t.faces else { continue };
+        tracks.extend(build_tracks(faces, gap).into_iter().map(|mut track| {
+            track.id += t.id as usize * TEMPLATE_TRACK_BASE;
+            track
+        }));
+    }
+    tracks
+}
+
+/// 今のフレームの範囲をお手本として切り出し、動画全体から似た場所を探し始める。
+/// body は {frame, x, y, w, h} (フレームの px)
+fn start_template(state: &Shared, body: &Value) -> Result<Value> {
+    let (input, analysis, cache) = {
+        let s = state.lock().unwrap();
+        match (&s.input, &s.analysis, &s.cache) {
+            (Some(i), Some(a), Some(c)) => (i.clone(), a.clone(), c.clone()),
+            _ => bail!("まだ解析していません"),
+        }
+    };
+    let info = &analysis.0.info;
+    let num = |k: &str| {
+        body[k]
+            .as_f64()
+            .filter(|n| n.is_finite() && *n >= 0.0)
+            .map(|n| n.round() as u64)
+            .ok_or_else(|| anyhow!("お手本の {k} が正しくありません"))
+    };
+    let frame = num("frame")?;
+    let (x, y) = (num("x")? as u32, num("y")? as u32);
+    let w = (num("w")? as u32).min(info.width.saturating_sub(x));
+    let h = (num("h")? as u32).min(info.height.saturating_sub(y));
+    if w < MIN_TEMPLATE_SIZE || h < MIN_TEMPLATE_SIZE {
+        bail!("お手本の範囲が小さすぎます。{MIN_TEMPLATE_SIZE}px 以上の大きさで囲んでください");
+    }
+
+    let (id, image) = cache.new_template();
+    if let Some(dir) = image.parent() {
+        std::fs::create_dir_all(dir).with_context(|| format!("保存先を作れません: {}", dir.display()))?;
+    }
+    let time = (frame as f64 + 0.5) / info.fps.as_f64();
+    let (ffmpeg, _) = require_ffmpeg()?;
+    let out = Command::new(ffmpeg)
+        .args(["-v", "error", "-y", "-ss", &format!("{time:.6}"), "-i"])
+        .arg(&input)
+        .args(["-frames:v", "1", "-vf", &format!("crop={w}:{h}:{x}:{y}")])
+        .arg(&image)
+        .output()
+        .context("ffmpeg を起動できません")?;
+    if !out.status.success() || !image.is_file() {
+        bail!(
+            "お手本を切り出せません: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    let template = match Template::load(&image) {
+        Ok(t) => t,
+        Err(e) => {
+            let _ = std::fs::remove_file(&image);
+            return Err(e);
+        }
+    };
+    let mut saved = SavedTemplate {
+        id,
+        image,
+        frame,
+        rect: [x, y, w, h],
+        faces: None,
+    };
+    cache.save_template(&saved)?;
+
+    let shared = state.clone();
+    let path = input.clone();
+    let result = start_job(state, Phase::Analyzing, "template", input, move |progress, cancel| {
+        let opts = Options::default();
+        let info = probe(&path)?;
+        let detector = Box::new(TemplateDetector::new(vec![template]));
+        let found = analyze_with(
+            &path,
+            info,
+            detector,
+            &opts,
+            Partial::default(),
+            &mut |_, _| Ok(()),
+            Some(progress),
+            cancel,
+        );
+        let found = match found {
+            Ok(a) => a,
+            Err(e) => {
+                // 途中で止めたお手本は残さない
+                let _ = cache.delete_template(id);
+                return Err(e);
+            }
+        };
+        saved.faces = Some(found.faces);
+        cache.save_template(&saved)?;
+        let mut s = shared.lock().unwrap();
+        s.templates.push(saved);
+        let tracks = all_tracks(&analysis.0, &s.templates);
+        s.analysis = Some(Arc::new((analysis.0.clone(), tracks)));
+        Ok(Phase::Ready)
+    });
+    if let Err(e) = result {
+        let _ = cache_delete_template(state, id);
+        return Err(e);
+    }
+    Ok(json!({ "id": id }))
+}
+
+fn cache_delete_template(state: &Shared, id: u64) -> Result<()> {
+    match state.lock().unwrap().cache.clone() {
+        Some(c) => c.delete_template(id),
+        None => Ok(()),
+    }
+}
+
+/// お手本と、それで見つけた場所を消す。body は {id}
+fn delete_template(state: &Shared, body: &Value) -> Result<Value> {
+    let id = body["id"]
+        .as_u64()
+        .ok_or_else(|| anyhow!("消すお手本を指定してください"))?;
+    let mut s = state.lock().unwrap();
+    if matches!(s.phase, Phase::Analyzing | Phase::Rendering) {
+        bail!("処理中です。終わるか中止してから消してください");
+    }
+    let (Some(cache), Some(analysis)) = (s.cache.clone(), s.analysis.clone()) else {
+        bail!("まだ解析していません");
+    };
+    cache.delete_template(id)?;
+    s.templates.retain(|t| t.id != id);
+    let tracks = all_tracks(&analysis.0, &s.templates);
+    s.analysis = Some(Arc::new((analysis.0.clone(), tracks)));
     Ok(json!({}))
 }
 
@@ -487,14 +662,20 @@ fn start_render(state: &Shared, body: &Value) -> Result<Value> {
         ..Options::default()
     };
     let output = free_output_path(&input);
-    start_job(state, Phase::Rendering, input.clone(), move |progress, cancel| {
-        let faces = kept_faces(&analysis.1, &keep);
-        let result = render(&input, &output, &opts, &faces, Some(progress), cancel);
-        if result.is_err() {
-            let _ = std::fs::remove_file(&output); // 書きかけを残さない
-        }
-        result.map(|_| Phase::Done(output))
-    })?;
+    start_job(
+        state,
+        Phase::Rendering,
+        "render",
+        input.clone(),
+        move |progress, cancel| {
+            let faces = kept_faces(&analysis.1, &keep);
+            let result = render(&input, &output, &opts, &faces, Some(progress), cancel);
+            if result.is_err() {
+                let _ = std::fs::remove_file(&output); // 書きかけを残さない
+            }
+            result.map(|_| Phase::Done(output))
+        },
+    )?;
     Ok(json!({}))
 }
 

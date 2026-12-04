@@ -264,7 +264,7 @@ impl Blurrer {
         let patches: Vec<_> = boxes
             .iter()
             .filter_map(|b| {
-                let padding = if b.source == Source::Manual {
+                let padding = if matches!(b.source, Source::Manual | Source::Template) {
                     0.0
                 } else {
                     self.opts.padding
