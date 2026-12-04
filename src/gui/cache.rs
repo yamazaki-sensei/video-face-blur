@@ -4,13 +4,15 @@
 //! ファイル名やパスが変わっても、中身が同じなら同じ動画とみなす。
 //! 保存先は macOS では ~/Library/Caches/face-blur/analysis、それ以外では ~/.cache/face-blur/analysis
 //! (FACE_BLUR_CACHE_DIR で変えられる)。
+//! ファイル名は `{動画のキー}-{検出器}.json` (解析結果) と `{動画のキー}-{検出器}.selection.json` (選択)。
 
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::Read;
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
 
 use face_blur::detector::{FaceBox, Source};
@@ -37,17 +39,27 @@ pub enum Saved {
 #[derive(Debug, Clone)]
 pub struct Cache {
     path: PathBuf,
+    /// 動画のキー (video_key)。同じ動画の保存をまとめて消すときに使う
+    key: String,
+    /// 動画のパス。保存済みの一覧で名前を出すために記録する
+    input: PathBuf,
     /// 検出の設定。保存したときと違えば、保存した結果は使わない
     settings: String,
 }
 
 impl Cache {
     pub fn new(input: &Path, detector: &str, settings: String) -> Result<Self> {
-        let dir = cache_dir()?.join("analysis");
+        let key = video_key(input)?;
         Ok(Self {
-            path: dir.join(format!("{}-{detector}.json", video_key(input)?)),
+            path: analysis_dir()?.join(format!("{key}-{detector}.json")),
+            key,
+            input: input.to_path_buf(),
             settings,
         })
+    }
+
+    pub fn key(&self) -> &str {
+        &self.key
     }
 
     fn selection_path(&self) -> PathBuf {
@@ -74,6 +86,7 @@ impl Cache {
         self.write(json!({
             "format": FORMAT,
             "settings": self.settings,
+            "input": self.input.display().to_string(),
             "next_frame": p.next_frame,
             "frames": null,
             "faces": faces_json(&p.faces),
@@ -84,6 +97,7 @@ impl Cache {
         self.write(json!({
             "format": FORMAT,
             "settings": self.settings,
+            "input": self.input.display().to_string(),
             "frames": frames,
             "faces": faces_json(faces),
         }))
@@ -118,6 +132,131 @@ fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
     std::fs::write(&tmp, data).with_context(|| format!("保存できません: {}", tmp.display()))?;
     std::fs::rename(&tmp, path).with_context(|| format!("保存できません: {}", path.display()))?;
     Ok(())
+}
+
+/// 保存してある解析を動画ごとにまとめた一覧 (新しい順)
+pub fn list() -> Result<Vec<Value>> {
+    list_in(&analysis_dir()?)
+}
+
+/// 1 つの動画の保存 (すべての検出器の解析結果と選択) を消す。消したファイルの数を返す
+pub fn delete(key: &str) -> Result<usize> {
+    delete_in(&analysis_dir()?, key)
+}
+
+#[derive(Default)]
+struct Entry {
+    input: Option<String>,
+    /// 検出器の名前 → (解析結果の中身, 選択があるか)
+    detectors: BTreeMap<String, (Option<Value>, bool)>,
+    bytes: u64,
+    modified: u64,
+}
+
+fn list_in(dir: &Path) -> Result<Vec<Value>> {
+    let read = match std::fs::read_dir(dir) {
+        Ok(r) => r,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(vec![]),
+        Err(e) => return Err(e).with_context(|| format!("読めません: {}", dir.display())),
+    };
+    let mut entries: BTreeMap<String, Entry> = BTreeMap::new();
+    for file in read.flatten() {
+        let name = file.file_name().to_string_lossy().into_owned();
+        let Some(key) = key_of(&name) else { continue };
+        let Ok(meta) = file.metadata() else { continue };
+        let entry = entries.entry(key.to_owned()).or_default();
+        entry.bytes += meta.len();
+        let modified = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok());
+        entry.modified = entry.modified.max(modified.map_or(0, |d| d.as_secs()));
+        // 書き途中の一時ファイルは大きさだけ数える
+        let rest = &name[key.len() + 1..];
+        if let Some(detector) = rest.strip_suffix(".selection.json") {
+            entry.detectors.entry(detector.to_owned()).or_default().1 = true;
+        } else if let Some(detector) = rest.strip_suffix(".json") {
+            let saved: Option<Value> = std::fs::read(file.path())
+                .ok()
+                .and_then(|b| serde_json::from_slice(&b).ok());
+            if let Some(input) = saved.as_ref().and_then(|v| v["input"].as_str()) {
+                entry.input = Some(input.to_owned());
+            }
+            entry.detectors.entry(detector.to_owned()).or_default().0 = saved;
+        }
+    }
+    let mut out: Vec<(u64, Value)> = entries
+        .into_iter()
+        .map(|(key, e)| {
+            let detectors: Vec<Value> = e
+                .detectors
+                .into_iter()
+                .map(|(name, (saved, selection))| {
+                    let saved = saved.unwrap_or(Value::Null);
+                    let status = match (saved["frames"].as_u64(), saved["next_frame"].as_u64()) {
+                        (Some(_), _) => json!("complete"),
+                        (None, Some(_)) => json!("partial"),
+                        _ => Value::Null,
+                    };
+                    json!({
+                        "name": name,
+                        "status": status,
+                        "frames": saved["frames"],
+                        "next_frame": saved["next_frame"],
+                        "selection": selection,
+                    })
+                })
+                .collect();
+            let v = json!({
+                "key": key,
+                "input": e.input,
+                "detectors": detectors,
+                "bytes": e.bytes,
+                "modified": e.modified,
+            });
+            (e.modified, v)
+        })
+        .collect();
+    out.sort_by_key(|(modified, _)| std::cmp::Reverse(*modified));
+    Ok(out.into_iter().map(|(_, v)| v).collect())
+}
+
+fn delete_in(dir: &Path, key: &str) -> Result<usize> {
+    if !valid_key(key) {
+        bail!("保存の指定が正しくありません: {key}");
+    }
+    let read = match std::fs::read_dir(dir) {
+        Ok(r) => r,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e).with_context(|| format!("読めません: {}", dir.display())),
+    };
+    let mut n = 0;
+    for file in read.flatten() {
+        if key_of(&file.file_name().to_string_lossy()) == Some(key) {
+            std::fs::remove_file(file.path()).with_context(|| format!("消せません: {}", file.path().display()))?;
+            n += 1;
+        }
+    }
+    Ok(n)
+}
+
+/// `{16 桁の 16 進}-{大きさ}` (video_key の形) か
+fn valid_key(key: &str) -> bool {
+    key.split_once('-').is_some_and(|(hash, size)| {
+        hash.len() == 16
+            && hash.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            && !size.is_empty()
+            && size.bytes().all(|b| b.is_ascii_digit())
+    })
+}
+
+/// ファイル名の先頭にある動画のキー。保存のファイルでなければ None
+fn key_of(name: &str) -> Option<&str> {
+    let hash_end = name.find('-')?;
+    let size_end = hash_end + 1 + name[hash_end + 1..].find('-')?;
+    let key = &name[..size_end];
+    valid_key(key).then_some(key)
+}
+
+fn analysis_dir() -> Result<PathBuf> {
+    Ok(cache_dir()?.join("analysis"))
 }
 
 fn cache_dir() -> Result<PathBuf> {
@@ -206,7 +345,81 @@ mod tests {
     fn cache_in(dir: &Path, settings: &str) -> Cache {
         Cache {
             path: dir.join("v-vision.json"),
+            key: "v".into(),
+            input: "/videos/v.mp4".into(),
             settings: settings.into(),
+        }
+    }
+
+    const KEY: &str = "0123456789abcdef-42";
+
+    fn cache_for(dir: &Path, key: &str, detector: &str) -> Cache {
+        Cache {
+            path: dir.join(format!("{key}-{detector}.json")),
+            key: key.into(),
+            input: "/videos/a.mp4".into(),
+            settings: "s".into(),
+        }
+    }
+
+    #[test]
+    fn list_groups_detectors_by_video() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(list_in(&dir.path().join("none")).unwrap().is_empty());
+        let vision = cache_for(dir.path(), KEY, "vision");
+        vision.save_complete(20, &BTreeMap::new()).unwrap();
+        vision.save_selection(&json!({ "keep": [] })).unwrap();
+        cache_for(dir.path(), KEY, "yunet")
+            .save_partial(&Partial {
+                next_frame: 8,
+                faces: BTreeMap::new(),
+            })
+            .unwrap();
+        std::fs::write(dir.path().join("unrelated.json"), "{}").unwrap();
+
+        let list = list_in(dir.path()).unwrap();
+        assert_eq!(list.len(), 1);
+        let v = &list[0];
+        assert_eq!(v["key"], KEY);
+        assert_eq!(v["input"], "/videos/a.mp4");
+        assert_eq!(
+            v["detectors"],
+            json!([
+                { "name": "vision", "status": "complete", "frames": 20, "next_frame": null, "selection": true },
+                { "name": "yunet", "status": "partial", "frames": null, "next_frame": 8, "selection": false },
+            ])
+        );
+        assert!(v["bytes"].as_u64().unwrap() > 0);
+    }
+
+    #[test]
+    fn delete_removes_only_that_video() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = "fedcba9876543210-42";
+        for (key, detector) in [(KEY, "vision"), (KEY, "yunet"), (other, "vision")] {
+            let c = cache_for(dir.path(), key, detector);
+            c.save_complete(1, &BTreeMap::new()).unwrap();
+            c.save_selection(&json!({})).unwrap();
+        }
+        assert_eq!(delete_in(dir.path(), KEY).unwrap(), 4);
+        let list = list_in(dir.path()).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0]["key"], other);
+        assert_eq!(delete_in(dir.path(), KEY).unwrap(), 0);
+    }
+
+    #[test]
+    fn delete_rejects_other_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        for key in [
+            "",
+            "../x",
+            "0123456789abcdef",
+            "0123456789ABCDEF-1",
+            "0123456789abcdef-",
+            "0123456789abcdef-1/..",
+        ] {
+            assert!(delete_in(dir.path(), key).is_err(), "{key}");
         }
     }
 

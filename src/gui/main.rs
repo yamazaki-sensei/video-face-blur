@@ -139,6 +139,8 @@ fn handle(mut req: Request, state: &Shared, port: u16) -> Result<()> {
         }
         (Method::Post, "/api/reveal") => reveal(state),
         (Method::Post, "/api/selection") => read_json(&mut req).and_then(|body| save_selection(state, &body)),
+        (Method::Get, "/api/caches") => cache::list().map(|list| json!({ "caches": list })),
+        (Method::Post, "/api/caches/delete") => read_json(&mut req).and_then(|body| delete_cache(state, &body)),
         _ => return Ok(req.respond(Response::empty(404))?),
     };
     let (code, body) = match result {
@@ -447,6 +449,24 @@ fn save_selection(state: &Shared, body: &Value) -> Result<Value> {
         .ok_or_else(|| anyhow!("まだ解析していません"))?;
     cache.save_selection(body)?;
     Ok(json!({}))
+}
+
+/// 1 つの動画の保存 (すべての検出器の解析結果と選択) を消す
+fn delete_cache(state: &Shared, body: &Value) -> Result<Value> {
+    let key = body["key"]
+        .as_str()
+        .ok_or_else(|| anyhow!("消す保存を指定してください"))?;
+    // 解析を始めるのと入れ違いにならないよう、消し終わるまで止めておく
+    let mut s = state.lock().unwrap();
+    if s.cache.as_ref().is_some_and(|c| c.key() == key) {
+        if matches!(s.phase, Phase::Analyzing) {
+            bail!("解析中の動画の保存は消せません。終わるか中止してから消してください");
+        }
+        // 開いている動画なら、選択の自動保存で書き戻されないようにする
+        s.cache = None;
+    }
+    let deleted = cache::delete(key)?;
+    Ok(json!({ "deleted": deleted }))
 }
 
 fn start_render(state: &Shared, body: &Value) -> Result<Value> {
