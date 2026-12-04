@@ -70,6 +70,11 @@ struct Args {
     #[arg(long, help_heading = "顔検出")]
     detect_width: Option<u32>,
 
+    /// 顔のほかにぼかす物 (車のスピードメーターなど) のお手本の画像。動画のフレームから、その物の周りを切り出した
+    /// PNG や JPEG がよく合う。各フレームでお手本と特徴点が一致する場所を探し、お手本の範囲をぼかす。何回でも指定できる
+    #[arg(long, value_name = "IMAGE", help_heading = "顔以外のぼかし")]
+    template: Vec<PathBuf>,
+
     /// この区間では顔を検出してもぼかさない。1:46-1:50 や 90-95.5 のように指定し、4:48- なら最後まで。
     /// 何回でも指定できる
     #[arg(long, value_name = "START-END", allow_hyphen_values = true, help_heading = "顔検出")]
@@ -181,6 +186,9 @@ fn main() -> ExitCode {
     {
         return usage_error("--detector combined / vision / both は macOS でのみ使えます");
     }
+    if let Some(missing) = args.template.iter().find(|p| !p.is_file()) {
+        return usage_error(format!("お手本の画像がありません: {}", missing.display()));
+    }
     if args.strength.is_nan() || args.strength <= 0.0 {
         return usage_error("--strength は正の値にしてください");
     }
@@ -202,6 +210,7 @@ fn main() -> ExitCode {
             threads: args.threads as usize,
             accel: args.accel,
             shape_check: !args.no_shape_check,
+            templates: args.template.clone(),
         },
         hold_frames: args.hold,
         detect_every: args.detect_every as usize,

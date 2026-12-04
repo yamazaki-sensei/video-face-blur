@@ -5,6 +5,8 @@
 //! 保存先は macOS では ~/Library/Caches/face-blur/analysis、それ以外では ~/.cache/face-blur/analysis
 //! (FACE_BLUR_CACHE_DIR で変えられる)。
 //! ファイル名は `{動画のキー}-{検出器}.json` (解析結果) と `{動画のキー}-{検出器}.selection.json` (選択)。
+//! 顔以外にぼかす物のお手本は検出器によらず動画ごとで、`{動画のキー}-template-{番号}.png` (画像) と
+//! `{動画のキー}-template-{番号}.json` (切り出した場所と、動画全体で見つけた場所)。
 
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -35,6 +37,18 @@ pub enum Saved {
     },
 }
 
+/// 顔以外にぼかす物のお手本 1 つ
+#[derive(Debug, Clone, PartialEq)]
+pub struct SavedTemplate {
+    pub id: u64,
+    pub image: PathBuf,
+    /// 切り出したフレームと、その中の範囲 (x, y, w, h)
+    pub frame: u64,
+    pub rect: [u32; 4],
+    /// 動画全体で見つけた場所。まだ探し終えていなければ None
+    pub faces: Option<BTreeMap<u64, Vec<FaceBox>>>,
+}
+
 /// 1 つの動画と解析の設定に対応する保存先
 #[derive(Debug, Clone)]
 pub struct Cache {
@@ -56,6 +70,11 @@ impl Cache {
             input: input.to_path_buf(),
             settings,
         })
+    }
+
+    /// 検出器を決める前の、お手本だけを扱う保存先 (解析結果と選択は読み書きしない)
+    pub fn for_video(input: &Path) -> Result<Self> {
+        Self::new(input, "video", String::new())
     }
 
     pub fn key(&self) -> &str {
@@ -118,6 +137,87 @@ impl Cache {
         let _ = std::fs::remove_file(self.selection_path());
     }
 
+    /// お手本の画像の保存先
+    pub fn template_image(&self, id: u64) -> PathBuf {
+        self.template_path(id, "png")
+    }
+
+    fn template_path(&self, id: u64, ext: &str) -> PathBuf {
+        self.path.with_file_name(format!("{}-template-{id}.{ext}", self.key))
+    }
+
+    /// 新しいお手本の番号と画像の保存先。画像は呼び出し側が書く
+    pub fn new_template(&self) -> (u64, PathBuf) {
+        let id = self.templates().iter().map(|t| t.id).max().map_or(1, |m| m + 1);
+        (id, self.template_path(id, "png"))
+    }
+
+    /// お手本の切り出した場所と、見つけた場所 (探し終えていなければ None) を保存する
+    pub fn save_template(&self, t: &SavedTemplate) -> Result<()> {
+        write_atomic(
+            &self.template_path(t.id, "json"),
+            json!({
+                "format": FORMAT,
+                "input": self.input.display().to_string(),
+                "frame": t.frame,
+                "rect": t.rect,
+                "faces": t.faces.as_ref().map(faces_json),
+            })
+            .to_string()
+            .as_bytes(),
+        )
+    }
+
+    /// この動画のお手本 (番号順)。画像がないものは除く
+    pub fn templates(&self) -> Vec<SavedTemplate> {
+        let Some(dir) = self.path.parent() else { return vec![] };
+        let prefix = format!("{}-template-", self.key);
+        let Ok(read) = std::fs::read_dir(dir) else {
+            return vec![];
+        };
+        let mut out: Vec<SavedTemplate> = read
+            .flatten()
+            .filter_map(|f| {
+                let name = f.file_name().to_string_lossy().into_owned();
+                let id: u64 = name.strip_prefix(&prefix)?.strip_suffix(".json")?.parse().ok()?;
+                let v: Value = serde_json::from_slice(&std::fs::read(f.path()).ok()?).ok()?;
+                if v["format"].as_u64() != Some(FORMAT) {
+                    return None;
+                }
+                let rect = v["rect"].as_array()?;
+                let r = |i: usize| rect.get(i)?.as_u64().map(|n| n as u32);
+                let image = self.template_path(id, "png");
+                image.is_file().then_some(())?;
+                Some(SavedTemplate {
+                    id,
+                    image,
+                    frame: v["frame"].as_u64()?,
+                    rect: [r(0)?, r(1)?, r(2)?, r(3)?],
+                    faces: if v["faces"].is_null() {
+                        None
+                    } else {
+                        Some(parse_faces(&v["faces"])?)
+                    },
+                })
+            })
+            .collect();
+        out.sort_by_key(|t| t.id);
+        out
+    }
+
+    pub fn delete_template(&self, id: u64) -> Result<()> {
+        for ext in ["json", "png"] {
+            let path = self.template_path(id, ext);
+            match std::fs::remove_file(&path) {
+                Err(e) if e.kind() != ErrorKind::NotFound => {
+                    return Err(e).with_context(|| format!("消せません: {}", path.display()));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     fn write(&self, v: Value) -> Result<()> {
         write_atomic(&self.path, v.to_string().as_bytes())
     }
@@ -170,6 +270,10 @@ fn list_in(dir: &Path) -> Result<Vec<Value>> {
         entry.modified = entry.modified.max(modified.map_or(0, |d| d.as_secs()));
         // 書き途中の一時ファイルは大きさだけ数える
         let rest = &name[key.len() + 1..];
+        // お手本は検出器ではないので、大きさだけ数える
+        if rest.starts_with("template-") {
+            continue;
+        }
         if let Some(detector) = rest.strip_suffix(".selection.json") {
             entry.detectors.entry(detector.to_owned()).or_default().1 = true;
         } else if let Some(detector) = rest.strip_suffix(".json") {
@@ -292,9 +396,15 @@ fn fnv1a(data: &[u8]) -> u64 {
 }
 
 fn source_from(name: &str) -> Option<Source> {
-    [Source::YuNet, Source::Vision, Source::MediaPipe, Source::Manual]
-        .into_iter()
-        .find(|s| s.name() == name)
+    [
+        Source::YuNet,
+        Source::Vision,
+        Source::MediaPipe,
+        Source::Manual,
+        Source::Template,
+    ]
+    .into_iter()
+    .find(|s| s.name() == name)
 }
 
 /// [[frame, [[x, y, w, h, score, source], ...]], ...]。ぼかしに使わない特徴点は保存しない
@@ -406,6 +516,46 @@ mod tests {
         assert_eq!(list.len(), 1);
         assert_eq!(list[0]["key"], other);
         assert_eq!(delete_in(dir.path(), KEY).unwrap(), 0);
+    }
+
+    #[test]
+    fn templates_are_saved_per_video_and_not_listed_as_detectors() {
+        let dir = tempfile::tempdir().unwrap();
+        let vision = cache_for(dir.path(), KEY, "vision");
+        vision.save_complete(20, &BTreeMap::new()).unwrap();
+        let (id, image) = vision.new_template();
+        assert_eq!(id, 1);
+        std::fs::write(&image, b"png").unwrap();
+        let mut t = SavedTemplate {
+            id,
+            image,
+            frame: 7,
+            rect: [10, 20, 300, 140],
+            faces: None,
+        };
+        vision.save_template(&t).unwrap();
+        // 検出器が違っても、同じ動画なら同じお手本
+        let yunet = cache_for(dir.path(), KEY, "yunet");
+        assert_eq!(yunet.templates(), vec![t.clone()]);
+        assert_eq!(yunet.new_template().0, 2);
+
+        t.faces = Some(BTreeMap::from([(
+            3,
+            vec![FaceBox {
+                source: Source::Template,
+                ..face(5.0)
+            }],
+        )]));
+        vision.save_template(&t).unwrap();
+        assert_eq!(vision.templates(), vec![t.clone()]);
+
+        let list = list_in(dir.path()).unwrap();
+        assert_eq!(list[0]["detectors"].as_array().unwrap().len(), 1);
+
+        vision.delete_template(id).unwrap();
+        assert!(vision.templates().is_empty());
+        assert!(!t.image.exists());
+        vision.delete_template(id).unwrap();
     }
 
     #[test]

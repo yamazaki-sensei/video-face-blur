@@ -140,6 +140,31 @@ pub fn analyze(
 ) -> Result<Analysis> {
     let info = probe_input(input)?;
     let mut detector = create_detector(info.width, info.height, &opts.detector)?;
+    analyze_with(
+        input,
+        info,
+        &mut |_, frame| detector.detect(frame),
+        opts,
+        resume,
+        checkpoint,
+        progress,
+        cancel,
+    )
+}
+
+/// [`analyze`] を、opts.detector の代わりに detect で行う。detect はフレーム番号とフレームを受け取る
+/// (GUI で、顔とお手本の画像に似た場所を同じフレームで探し、別々に保存するときなど)
+#[allow(clippy::too_many_arguments)]
+pub fn analyze_with(
+    input: &Path,
+    info: VideoInfo,
+    detect: DetectFn<'_>,
+    opts: &Options,
+    resume: Partial,
+    checkpoint: CheckpointFn<'_>,
+    progress: Option<Progress<'_>>,
+    cancel: &AtomicBool,
+) -> Result<Analysis> {
     let resume_from = resume.next_frame;
     let mut state = resume;
     let reader = FrameReader::open(input, &info, opts.hw_decode)?;
@@ -151,7 +176,7 @@ pub fn analyze(
             if index < resume_from {
                 return Ok(state.faces.get(&index).cloned().unwrap_or_default());
             }
-            let found = detector.detect(frame)?;
+            let found = detect(index, frame)?;
             if !found.is_empty() {
                 state.faces.insert(index, found.clone());
             }

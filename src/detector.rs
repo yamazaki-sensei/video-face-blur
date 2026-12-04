@@ -54,6 +54,8 @@ pub enum Source {
     MediaPipe,
     /// 利用者が画面で指定したぼかし (検出ではない)。padding で広げない
     Manual,
+    /// お手本の画像に似た場所 ([`crate::template`])。お手本の範囲をそのままぼかすので padding で広げない
+    Template,
 }
 
 impl Source {
@@ -63,6 +65,7 @@ impl Source {
             Source::Vision => "vision",
             Source::MediaPipe => "mediapipe",
             Source::Manual => "manual",
+            Source::Template => "template",
         }
     }
 }
@@ -155,6 +158,8 @@ pub struct DetectorOptions {
     pub accel: Accel,
     /// 顔の形 (縦横比と目の間隔) が顔らしくない検出を捨てる
     pub shape_check: bool,
+    /// 顔のほかにぼかす物のお手本の画像 ([`crate::template`])
+    pub templates: Vec<std::path::PathBuf>,
 }
 
 impl Default for DetectorOptions {
@@ -167,12 +172,25 @@ impl Default for DetectorOptions {
             threads: 2,
             accel: Accel::Cpu,
             shape_check: true,
+            templates: Vec::new(),
         }
     }
 }
 
 /// frame_w x frame_h のフレームを検出するための、opts.kind の検出器を作る。
+/// opts.templates があれば、お手本の画像に似た場所の検出も加える
 pub fn create_detector(frame_w: u32, frame_h: u32, opts: &DetectorOptions) -> Result<Box<dyn Detect>> {
+    let faces = create_face_detector(frame_w, frame_h, opts)?;
+    if opts.templates.is_empty() {
+        return Ok(faces);
+    }
+    Ok(Box::new(crate::template::WithTemplates {
+        faces,
+        templates: crate::template::TemplateDetector::load(&opts.templates)?,
+    }))
+}
+
+fn create_face_detector(frame_w: u32, frame_h: u32, opts: &DetectorOptions) -> Result<Box<dyn Detect>> {
     #[cfg(target_os = "macos")]
     {
         use crate::vision::{Both, Combined, Vision};

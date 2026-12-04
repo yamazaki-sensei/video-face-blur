@@ -40,11 +40,11 @@ main { padding: 16px; }
 .bar { height: 8px; background: var(--line); border-radius: 4px; overflow: hidden; margin: 12px 0; }
 .bar > div { height: 100%; width: 0; background: var(--accent); transition: width .3s; }
 .error { color: var(--drop); white-space: pre-wrap; text-align: left; }
-#review { display: grid; grid-template-columns: minmax(0, 1fr) 360px; gap: 16px; align-items: start; }
-@media (max-width: 900px) { #review { grid-template-columns: 1fr; } }
+#review, #prepare { display: grid; grid-template-columns: minmax(0, 1fr) 360px; gap: 16px; align-items: start; }
+@media (max-width: 900px) { #review, #prepare { grid-template-columns: 1fr; } }
 .stage { position: relative; width: 100%; background: #000; border-radius: 8px; overflow: hidden; }
 .stage video { position: absolute; inset: 0; width: 100%; height: 100%; }
-#overlay { position: absolute; inset: 0; pointer-events: none; }
+#overlay, #prep-overlay { position: absolute; inset: 0; pointer-events: none; }
 .region { position: absolute; border-radius: 50%; }
 .region.keep { backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px); }
 .region.outline { box-shadow: 0 0 0 2px var(--accent); }
@@ -79,7 +79,7 @@ aside .foot .hint { color: var(--muted); font-size: 12px; }
 @media (prefers-color-scheme: dark) { :root { --manual: #3ddc84; } }
 .region.manual { box-shadow: 0 0 0 2px var(--manual); }
 .region.manual.blurred { backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px); }
-#overlay.adding { pointer-events: auto; cursor: crosshair; }
+#overlay.adding, #prep-overlay.adding { pointer-events: auto; cursor: crosshair; }
 .stage.adding { outline: 3px solid var(--manual); }
 .manual-panel { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 12px; margin-top: 12px; }
 .manual-panel .bar-row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
@@ -88,7 +88,22 @@ aside .foot .hint { color: var(--muted); font-size: 12px; }
   border: 1px solid var(--line); background: var(--bg); color: var(--text); font-variant-numeric: tabular-nums; }
 .manual-panel label { display: flex; gap: 4px; align-items: center; color: var(--muted); }
 #add-manual[aria-pressed=true] { background: var(--manual); border-color: var(--manual); color: #fff; font-weight: 600; }
-#manual-list { margin-top: 8px; display: grid; gap: 4px; }
+#manual-list, #template-list { margin-top: 8px; display: grid; gap: 4px; }
+:root { --template: #b8860b; }
+@media (prefers-color-scheme: dark) { :root { --template: #ffc94d; } }
+#add-template[aria-pressed=true] { background: var(--template); border-color: var(--template); color: #000; font-weight: 600; }
+.stage.templating { outline: 3px solid var(--template); }
+#rubber, #prep-rubber { position: absolute; border: 2px solid var(--template); background: rgba(255, 201, 77, .15); pointer-events: none; }
+.manual-row .name.template { color: var(--template); }
+.track .kind { color: var(--template); font-weight: 600; }
+#prep-add[aria-pressed=true] { background: var(--template); border-color: var(--template); color: #000; font-weight: 600; }
+.prep-body { padding: 12px; display: grid; gap: 10px; overflow-y: auto; }
+.prep-body p { margin: 0; color: var(--muted); font-size: 13px; }
+.prep-row { display: grid; grid-template-columns: 96px 1fr auto; gap: 10px; align-items: center; padding: 6px; border-radius: 6px; cursor: pointer; }
+.prep-row:hover { background: var(--soft); }
+.prep-row img { width: 96px; height: 60px; object-fit: contain; background: #000; border-radius: 4px; }
+.prep-row .sub { color: var(--muted); font-size: 12px; }
+.prep-row button { padding: 3px 8px; font-size: 12px; }
 .manual-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; padding: 6px; border-radius: 6px; cursor: pointer; }
 .manual-row:hover { background: var(--soft); }
 .manual-row.active { background: var(--soft); outline: 2px solid var(--manual); }
@@ -129,6 +144,31 @@ aside .foot .hint { color: var(--muted); font-size: 12px; }
       <div id="cache-list"></div>
     </div>
   </section>
+  <section id="prepare" hidden>
+    <div>
+      <div class="stage" id="prep-stage">
+        <video id="prep-video" controls preload="auto" playsinline></video>
+        <div id="prep-overlay"></div>
+        <div id="prep-rubber" hidden></div>
+      </div>
+      <div class="controls">
+        <span id="prep-clock"></span>
+        <span>← → でコマ送り</span>
+      </div>
+    </div>
+    <aside>
+      <div class="head"><strong>顔以外にぼかす物を切り出す</strong></div>
+      <div class="prep-body">
+        <p>スピードメーターなど、顔のほかにぼかしたい物が映っている場面で「枠で囲んで切り出す」を押し、動画の上をドラッグして囲みます。囲んだ範囲をお手本にして、解析のときに顔と一緒に動画全体から似た場所を探します。周りの模様も含めて少し広めに囲むと見つかりやすくなります(囲んだ範囲がそのままぼける範囲です)。</p>
+        <div><button id="prep-add" aria-pressed="false">枠で囲んで切り出す</button></div>
+        <div id="prep-templates"></div>
+      </div>
+      <div class="foot">
+        <p class="hint" id="prep-hint">何も切り出さずに解析することもできます。解析のあとでも追加できます。</p>
+        <button id="prep-analyze" class="primary">解析する</button>
+      </div>
+    </aside>
+  </section>
   <section id="busy" class="notice" hidden>
     <h2 id="busy-title"></h2>
     <div class="bar"><div id="busy-bar"></div></div>
@@ -144,6 +184,7 @@ aside .foot .hint { color: var(--muted); font-size: 12px; }
       <div class="stage" id="stage">
         <video id="video" controls preload="auto" playsinline></video>
         <div id="overlay"></div>
+        <div id="rubber" hidden></div>
       </div>
       <div class="controls">
         <label><input type="checkbox" id="show-blur" checked> ぼかしを重ねて表示</label>
@@ -162,6 +203,14 @@ aside .foot .hint { color: var(--muted); font-size: 12px; }
         </div>
         <p class="controls" id="manual-hint">ボタンを押してから動画の上をクリックすると、その点を中心に円形のぼかしを加えます。今の時刻から「長さ」の間ぼかします。追加をやめるにはもう一度ボタンを押すか Esc。</p>
         <div id="manual-list"></div>
+      </div>
+      <div class="manual-panel">
+        <div class="bar-row">
+          <h3>顔以外にぼかす物</h3>
+          <button id="add-template" aria-pressed="false">枠で囲んで登録</button>
+        </div>
+        <p class="controls">スピードメーターなど、顔のほかにぼかしたい物を、ボタンを押してから動画の上でドラッグして囲むと、それをお手本にして動画全体から似た場所を探し、右の一覧に加えます。大きさや向きが変わっても、針や数字が変わっても見つかります。周りの模様も含めて少し広めに囲むと見つかりやすくなります(囲んだ範囲がそのままぼける範囲です)。探すのには顔の解析と同じくらいの時間がかかります。</p>
+        <div id="template-list"></div>
       </div>
     </div>
     <aside>
@@ -199,6 +248,11 @@ let manuals = [];
 let nextManualId = 1;
 let focusManual = null;
 let lastPhase = null;
+let templating = false;     // 枠で囲んでお手本を登録しているところ
+let prep = null;            // 解析の前に開いた動画 (/api/video の結果)
+let prepFor = null;         // prep の動画のパス
+let prepAdding = false;     // 解析の前の画面で、枠で囲んでいるところ
+const prepVideo = $("prep-video");
 let videoLoadedFor = null;
 
 async function api(path, body) {
@@ -220,7 +274,8 @@ function fmtTime(sec) {
 let shownSection = null;
 function show(section) {
   shownSection = section;
-  for (const id of ["welcome", "busy", "failed", "review"]) $(id).hidden = id !== section;
+  for (const id of ["welcome", "prepare", "busy", "failed", "review"]) $(id).hidden = id !== section;
+  if (section !== "prepare") prepVideo.pause();
 }
 
 // ---- 進み具合 ----
@@ -229,10 +284,13 @@ async function poll() {
   try { s = await api("/api/status"); } catch { setTimeout(poll, 1000); return; }
   const busy = s.phase === "analyzing" || s.phase === "rendering";
   $("analyze").disabled = $("pick").disabled = $("render").disabled = $("detector").disabled = busy;
+  $("prep-analyze").disabled = busy;
   if (s.input && !$("path").value) $("path").value = s.input;
   if (busy) {
     show("busy");
     $("busy-title").textContent = s.phase === "rendering" ? "選んだ場所をぼかして書き出しています"
+      : s.task === "template" ? "お手本に似た場所を動画全体から探しています"
+      : s.task === "faces_template" ? "動画全体の顔と、お手本に似た場所を検出しています"
       : s.resumed_from > 0 ? "前回の続きから顔を検出しています" : "動画全体の顔を検出しています";
     const pct = s.total ? Math.min(100, s.done * 100 / s.total) : 0;
     $("busy-bar").style.width = pct + "%";
@@ -240,6 +298,8 @@ async function poll() {
   } else if (s.phase === "error") {
     show("failed");
     $("failed-text").textContent = s.detail;
+  } else if (s.phase === "opened") {
+    if (shownSection !== "prepare" || prepFor !== s.input) await enterPrepare(s);
   } else if (s.phase === "ready" || s.phase === "done") {
     if (lastPhase !== s.phase || !analysis) await enterReview(s);
   } else {
@@ -272,18 +332,29 @@ function fmtRemaining(sec) {
   return `${String(Math.floor(total / 60)).padStart(2, "0")}:${String(total % 60).padStart(2, "0")}`;
 }
 
+async function loadAnalysis() {
+  analysis = await api("/api/analysis");
+  // 前に同じ動画で選んだ内容があれば戻す。前回の保存のあとに増えた場所 (お手本で見つけた場所など) はぼかす
+  const sel = analysis.selection;
+  const ids = new Set(analysis.tracks.map((t) => t.id));
+  const known = sel?.known ? new Set(sel.known) : null;
+  keep = sel?.keep
+    ? new Set([...ids].filter((id) => sel.keep.includes(id) || (known && !known.has(id))))
+    : ids;
+  buildTemplateList();
+  return sel;
+}
+
 async function enterReview(s) {
   if (!analysis || lastPhase === "analyzing") {
-    analysis = await api("/api/analysis");
-    // 前に同じ動画で選んだ内容があれば戻す
-    const sel = analysis.selection;
-    const ids = new Set(analysis.tracks.map((t) => t.id));
-    keep = sel?.keep ? new Set(sel.keep.filter((id) => ids.has(id))) : ids;
+    const reloading = analysis !== null;
+    const sel = await loadAnalysis();
     manuals = (sel?.manual ?? []).map((m) => ({ ...m, id: nextManualId++ }));
     focusManual = null;
     buildManualList();
     focusId = null;
     buildList();
+    if (reloading && videoLoadedFor === s.input) makeThumbnails();
     const notes = [];
     if (s.from_cache) notes.push("解析済みの結果を使っています。");
     if (sel) notes.push("前回の選択を戻しました。");
@@ -332,8 +403,9 @@ function buildList() {
     check.onclick = (e) => { e.stopPropagation(); setKeep(t.id, check.checked); };
     const canvas = Object.assign(document.createElement("canvas"), { width: 192, height: 144 });
     const info = document.createElement("div");
+    const kind = t.template ? `<span class="kind">ぼかす物 #${t.template}</span>・` : "";
     info.innerHTML = `<div class="time">${fmtTime(r.startSec)} – ${fmtTime(r.endSec)}</div>
-      <div class="sub">${(r.endSec - r.startSec).toFixed(1)} 秒・検出 ${t.faces.length} フレーム</div>`;
+      <div class="sub">${kind}${(r.endSec - r.startSec).toFixed(1)} 秒・検出 ${t.faces.length} フレーム</div>`;
     row.append(check, canvas, info);
     row.onclick = () => focusTrack(t.id, true);
     list.append(row);
@@ -359,7 +431,7 @@ function focusTrack(id, seek) {
   focusId = id;
   document.querySelectorAll(".track").forEach((el) => el.classList.toggle("active", Number(el.dataset.id) === id));
   if (seek) {
-    const r = trackRange(analysis.tracks[id]);
+    const r = trackRange(analysis.tracks.find((t) => t.id === id));
     // その場面の頭で止めておく。再生は利用者が始める
     video.pause();
     video.currentTime = r.startSec + 0.001;
@@ -378,8 +450,8 @@ async function makeThumbnails() {
     await new Promise((ok) => v.addEventListener("seeked", ok, { once: true }));
     const canvas = document.querySelector(`.track[data-id="${t.id}"] canvas`);
     if (!canvas) continue;
-    // 顔の 2.2 倍の範囲を 4:3 で切り出す
-    let cw = Math.max(b.w, b.h * 4 / 3) * 2.2, ch = cw * 3 / 4;
+    // 顔の 2.2 倍 (ぼかす物はそれ自体が大きいので 1.4 倍) の範囲を 4:3 で切り出す
+    let cw = Math.max(b.w, b.h * 4 / 3) * (t.template ? 1.4 : 2.2), ch = cw * 3 / 4;
     const cx = b.x + b.w / 2, cy = b.y + b.h / 2;
     const ctx = canvas.getContext("2d");
     ctx.drawImage(v, cx - cw / 2, cy - ch / 2, cw, ch, 0, 0, canvas.width, canvas.height);
@@ -512,7 +584,7 @@ $("show-blur").onchange = $("show-dropped").onchange = () => draw();
 $("pick").onclick = async () => {
   try {
     const { path } = await api("/api/pick", {});
-    if (path) { $("path").value = path; startAnalyze(); }
+    if (path) { $("path").value = path; openVideo(); }
   } catch (e) { alert(e.message); }
 };
 $("analyze").onclick = () => startAnalyze();
@@ -524,10 +596,13 @@ $("reanalyze").onclick = () => {
 let saveTimer = null;
 function saveSelectionSoon() {
   clearTimeout(saveTimer);
-  saveTimer = setTimeout(() => {
-    const manual = manuals.map(({ x, y, radius, start, end }) => ({ x, y, radius, start, end }));
-    api("/api/selection", { keep: [...keep], manual }).catch((e) => console.error(e));
-  }, 500);
+  saveTimer = setTimeout(() => saveSelection().catch((e) => console.error(e)), 500);
+}
+// known は保存したときにあったトラック。次に開いたとき、これにないトラックは新しく見つけたものとしてぼかす
+function saveSelection() {
+  clearTimeout(saveTimer);
+  const manual = manuals.map(({ x, y, radius, start, end }) => ({ x, y, radius, start, end }));
+  return api("/api/selection", { keep: [...keep], known: analysis.tracks.map((t) => t.id), manual });
 }
 
 // ---- 保存してある解析 ----
@@ -604,7 +679,7 @@ api("/api/version").then((v) => {
   if (v.dirty) el.append(Object.assign(document.createElement("span"), { className: "dirty", textContent: " +未コミットの変更" }));
   el.title = [`face-blur ${v.version}`, v.branch && `ブランチ ${v.branch}`, v.commit && `コミット ${v.commit}`].filter(Boolean).join("\n");
 }).catch((e) => console.error(e));
-$("path").addEventListener("keydown", (e) => { if (e.key === "Enter") startAnalyze(); });
+$("path").addEventListener("keydown", (e) => { if (e.key === "Enter") openVideo(); });
 
 async function startAnalyze(force = false) {
   const path = $("path").value.trim();
@@ -642,15 +717,16 @@ function manualFrames(m) {
 }
 
 function setAdding(on) {
+  if (on) setTemplating(false);
   $("add-manual").setAttribute("aria-pressed", on);
   $("overlay").classList.toggle("adding", on);
   $("stage").classList.toggle("adding", on);
 }
 $("add-manual").onclick = () => setAdding($("add-manual").getAttribute("aria-pressed") !== "true");
-addEventListener("keydown", (e) => { if (e.key === "Escape") setAdding(false); });
+addEventListener("keydown", (e) => { if (e.key === "Escape") { setAdding(false); setTemplating(false); } });
 
 $("overlay").addEventListener("click", (e) => {
-  if (!analysis || !$("overlay").classList.contains("adding")) return;
+  if (!analysis || templating || !$("overlay").classList.contains("adding")) return;
   video.pause();
   const rect = e.currentTarget.getBoundingClientRect();
   const k = analysis.width / rect.width;
@@ -730,6 +806,217 @@ function buildManualList() {
     list.append(row);
   }
 }
+
+// ---- 顔以外にぼかす物 (お手本) ----
+function setTemplating(on) {
+  if (on) setAdding(false);
+  templating = on;
+  $("add-template").setAttribute("aria-pressed", on);
+  $("overlay").classList.toggle("adding", on);
+  $("stage").classList.toggle("templating", on);
+  $("rubber").hidden = true;
+}
+$("add-template").onclick = () => setTemplating(!templating);
+
+// ---- ドラッグで範囲を囲む (確認画面と、解析の前の画面で使う) ----
+// ctx は {overlay, rubber, stage, video, dims (幅・高さを持つもの), active (囲めるか), done (囲んだ範囲を受け取る)}
+let drag = null;
+function framePoint(ctx, e) {
+  const rect = ctx.overlay.getBoundingClientRect(), d = ctx.dims();
+  const k = d.width / rect.width;
+  return {
+    x: Math.min(d.width, Math.max(0, (e.clientX - rect.left) * k)),
+    y: Math.min(d.height, Math.max(0, (e.clientY - rect.top) * k)),
+  };
+}
+function dragRect(e) {
+  const p = framePoint(drag.ctx, e), f = drag.from;
+  return {
+    x: Math.round(Math.min(f.x, p.x)), y: Math.round(Math.min(f.y, p.y)),
+    w: Math.round(Math.abs(p.x - f.x)), h: Math.round(Math.abs(p.y - f.y)),
+  };
+}
+// 範囲 (フレームの px) を枠で見せる
+function showRect(ctx, r) {
+  const scale = ctx.stage.clientWidth / ctx.dims().width;
+  Object.assign(ctx.rubber.style, {
+    left: r.x * scale + "px", top: r.y * scale + "px", width: r.w * scale + "px", height: r.h * scale + "px",
+  });
+  ctx.rubber.hidden = false;
+}
+function attachDrag(ctx) {
+  ctx.overlay.addEventListener("mousedown", (e) => {
+    if (!ctx.active() || e.button !== 0) return;
+    e.preventDefault();
+    ctx.video.pause();
+    drag = { ctx, from: framePoint(ctx, e) };
+  });
+}
+addEventListener("mousemove", (e) => { if (drag) showRect(drag.ctx, dragRect(e)); });
+addEventListener("mouseup", async (e) => {
+  if (!drag) return;
+  const r = dragRect(e), ctx = drag.ctx;
+  drag = null;
+  if (r.w < 16 || r.h < 16) { ctx.rubber.hidden = true; return; }
+  try { await ctx.done(r); } catch (err) { ctx.rubber.hidden = true; alert(err.message); }
+});
+
+attachDrag({
+  overlay: $("overlay"), rubber: $("rubber"), stage: $("stage"), video,
+  dims: () => analysis, active: () => analysis && templating,
+  done: async (r) => {
+    // 探し終えて一覧を読み直すとき、今の選択を戻せるように先に保存しておく
+    await saveSelection();
+    await api("/api/templates", { frame: currentFrame(video.currentTime), ...r });
+    setTemplating(false);
+    lastPhase = "analyzing";
+  },
+});
+
+function buildTemplateList() {
+  const list = $("template-list");
+  list.innerHTML = "";
+  for (const t of analysis.templates) {
+    const row = Object.assign(document.createElement("div"), { className: "manual-row" });
+    const name = Object.assign(document.createElement("span"), { className: "name template", textContent: `#${t.id}` });
+    const [x, y, w, h] = t.rect;
+    const info = document.createElement("span");
+    info.textContent = `${fmtTime(t.frame / analysis.fps)} の ${w}×${h}px ・ ${t.found} フレームで見つけました`;
+    const del = Object.assign(document.createElement("button"), { textContent: "削除" });
+    del.onclick = async (e) => {
+      e.stopPropagation();
+      if (!confirm(`お手本 #${t.id} と、それで見つけた場所をすべて消しますか?`)) return;
+      try {
+        await saveSelection();
+        await api("/api/templates/delete", { id: t.id });
+        await loadAnalysis();
+        buildList();
+        makeThumbnails();
+        updateSummary();
+        draw();
+      } catch (err) { alert(err.message); }
+    };
+    row.append(name, info, del);
+    // お手本を切り出したフレームを、囲んだ範囲を強調して見せる
+    row.onclick = () => {
+      video.pause();
+      video.currentTime = (t.frame + 0.1) / analysis.fps;
+      showRect({ stage: $("stage"), rubber: $("rubber"), dims: () => analysis }, { x, y, w, h });
+      setTimeout(() => { if (!templating) $("rubber").hidden = true; }, 1500);
+    };
+    list.append(row);
+  }
+}
+
+// ---- 解析の前に、顔以外にぼかす物を切り出す ----
+async function openVideo() {
+  const path = $("path").value.trim();
+  if (!path) return;
+  try {
+    analysis = null;
+    videoLoadedFor = null;
+    video.removeAttribute("src"); video.load();
+    await api("/api/open", { path });
+    lastPhase = "opened";
+    await enterPrepare({ input: path });
+  } catch (e) { alert(e.message); }
+}
+
+async function enterPrepare(s) {
+  prep = await api("/api/video");
+  if (prepFor !== s.input) {
+    prepFor = s.input;
+    prepVideo.src = "/video?" + encodeURIComponent(s.input);
+    $("prep-stage").style.aspectRatio = `${prep.width} / ${prep.height}`;
+  }
+  setPrepAdding(false);
+  buildPrepTemplates();
+  show("prepare");
+}
+
+// 時刻 time に画面に出ているフレーム (確認画面の currentFrame と同じ規則)
+function prepFrame() {
+  const f = Math.max(0, Math.floor(prepVideo.currentTime * prep.fps + 1e-3));
+  return prep.frames ? Math.min(prep.frames - 1, f) : f;
+}
+
+function setPrepAdding(on) {
+  prepAdding = on;
+  $("prep-add").setAttribute("aria-pressed", on);
+  $("prep-overlay").classList.toggle("adding", on);
+  $("prep-stage").classList.toggle("templating", on);
+  $("prep-rubber").hidden = true;
+}
+$("prep-add").onclick = () => setPrepAdding(!prepAdding);
+addEventListener("keydown", (e) => { if (e.key === "Escape") setPrepAdding(false); });
+
+attachDrag({
+  overlay: $("prep-overlay"), rubber: $("prep-rubber"), stage: $("prep-stage"), video: prepVideo,
+  dims: () => prep, active: () => prep && prepAdding && !$("prepare").hidden,
+  done: async (r) => {
+    await api("/api/templates", { frame: prepFrame(), ...r });
+    setPrepAdding(false);
+    prep = await api("/api/video");
+    buildPrepTemplates();
+  },
+});
+
+function buildPrepTemplates() {
+  const list = $("prep-templates");
+  list.innerHTML = "";
+  for (const t of prep.templates) {
+    const [x, y, w, h] = t.rect;
+    const row = Object.assign(document.createElement("div"), { className: "prep-row" });
+    const img = Object.assign(document.createElement("img"), { src: `/api/template-image?id=${t.id}`, alt: `お手本 #${t.id}` });
+    const info = document.createElement("div");
+    const status = t.found === null ? "解析のときに探します" : `前の解析で ${t.found} フレームで見つけました`;
+    info.innerHTML = `<div><strong>#${t.id}</strong> ${fmtTime(t.frame / prep.fps)} の ${w}×${h}px</div><div class="sub">${status}</div>`;
+    const del = Object.assign(document.createElement("button"), { textContent: "削除" });
+    del.onclick = async (e) => {
+      e.stopPropagation();
+      if (!confirm(`お手本 #${t.id} を消しますか?`)) return;
+      try {
+        await api("/api/templates/delete", { id: t.id });
+        prep = await api("/api/video");
+        buildPrepTemplates();
+      } catch (err) { alert(err.message); }
+    };
+    row.append(img, info, del);
+    // お手本を切り出したフレームに移り、囲んだ範囲を見せる
+    row.onclick = () => {
+      prepVideo.pause();
+      prepVideo.currentTime = (t.frame + 0.1) / prep.fps;
+      showRect({ stage: $("prep-stage"), rubber: $("prep-rubber"), dims: () => prep }, { x, y, w, h });
+      setTimeout(() => { if (!prepAdding) $("prep-rubber").hidden = true; }, 1500);
+    };
+    list.append(row);
+  }
+  const pending = prep.templates.filter((t) => t.found === null).length;
+  $("prep-hint").textContent = pending
+    ? `解析のときに、顔と一緒にお手本 ${pending} 個に似た場所を探します (お手本がないときより時間がかかります)。`
+    : "何も切り出さずに解析することもできます。解析のあとでも追加できます。";
+}
+
+$("prep-analyze").onclick = () => startAnalyze();
+
+prepVideo.addEventListener("timeupdate", () => {
+  if (prep) $("prep-clock").textContent = `${fmtTime(prepVideo.currentTime)} (フレーム ${prepFrame()})`;
+});
+prepVideo.addEventListener("seeked", () => {
+  if (prep) $("prep-clock").textContent = `${fmtTime(prepVideo.currentTime)} (フレーム ${prepFrame()})`;
+});
+
+// 解析の前の画面でも ← → で 1 フレームずつ送る
+addEventListener("keydown", (e) => {
+  if (!prep || $("prepare").hidden || (e.key !== "ArrowLeft" && e.key !== "ArrowRight")) return;
+  if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+  if (e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement) return;
+  e.preventDefault();
+  e.stopPropagation();
+  prepVideo.pause();
+  const frame = Math.max(0, prepFrame() + (e.key === "ArrowRight" ? 1 : -1));
+  prepVideo.currentTime = (frame + 0.1) / prep.fps;
+}, true);
 
 poll();
 </script>

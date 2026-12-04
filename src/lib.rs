@@ -7,6 +7,8 @@ pub mod mediapipe;
 pub mod pipeline;
 pub mod regions;
 pub mod review;
+pub mod sift;
+pub mod template;
 pub mod video_io;
 #[cfg(target_os = "macos")]
 pub mod vision;
