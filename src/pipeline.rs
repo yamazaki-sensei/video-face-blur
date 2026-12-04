@@ -16,7 +16,7 @@ use std::time::Instant;
 use anyhow::{Result, anyhow, bail};
 
 use crate::blur::{BlurOptions, Blurrer, ManualBlur};
-use crate::detector::{Detect, DetectorOptions, FaceBox, Frame, Source, create_detector};
+use crate::detector::{DetectorOptions, FaceBox, Frame, Source, create_detector};
 use crate::interval::TimeRange;
 use crate::video_io::{EncodeOptions, FrameReader, FrameSink, FrameSource, VideoInfo, VideoWriter, probe};
 
@@ -139,16 +139,26 @@ pub fn analyze(
     cancel: &AtomicBool,
 ) -> Result<Analysis> {
     let info = probe_input(input)?;
-    let detector = create_detector(info.width, info.height, &opts.detector)?;
-    analyze_with(input, info, detector, opts, resume, checkpoint, progress, cancel)
+    let mut detector = create_detector(info.width, info.height, &opts.detector)?;
+    analyze_with(
+        input,
+        info,
+        &mut |_, frame| detector.detect(frame),
+        opts,
+        resume,
+        checkpoint,
+        progress,
+        cancel,
+    )
 }
 
-/// [`analyze`] を、opts.detector の代わりに渡した検出器で行う (GUI で、お手本の画像に似た場所だけを探すときなど)
+/// [`analyze`] を、opts.detector の代わりに detect で行う。detect はフレーム番号とフレームを受け取る
+/// (GUI で、顔とお手本の画像に似た場所を同じフレームで探し、別々に保存するときなど)
 #[allow(clippy::too_many_arguments)]
 pub fn analyze_with(
     input: &Path,
     info: VideoInfo,
-    mut detector: Box<dyn Detect>,
+    detect: DetectFn<'_>,
     opts: &Options,
     resume: Partial,
     checkpoint: CheckpointFn<'_>,
@@ -166,7 +176,7 @@ pub fn analyze_with(
             if index < resume_from {
                 return Ok(state.faces.get(&index).cloned().unwrap_or_default());
             }
-            let found = detector.detect(frame)?;
+            let found = detect(index, frame)?;
             if !found.is_empty() {
                 state.faces.insert(index, found.clone());
             }

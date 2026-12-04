@@ -7,7 +7,7 @@
 //!
 //! 画面は 127.0.0.1 だけで待ち受けるローカルの HTTP サーバーが返す。
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -22,11 +22,11 @@ use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 
 use clap::ValueEnum;
 use face_blur::blur::{ManualBlur, expand_box};
-use face_blur::detector::{DetectorKind, DetectorOptions, Source};
+use face_blur::detector::{Detect, DetectorKind, DetectorOptions, FaceBox, Frame, Source, create_detector};
 use face_blur::pipeline::{Analysis, Interrupted, Options, Partial, analyze, analyze_with, render};
 use face_blur::review::{Track, build_tracks, kept_faces};
 use face_blur::template::{Template, TemplateDetector};
-use face_blur::video_io::{EncodeOptions, Encoder, probe, require_ffmpeg};
+use face_blur::video_io::{EncodeOptions, Encoder, VideoInfo, probe, require_ffmpeg};
 
 mod cache;
 
@@ -46,6 +46,8 @@ const MIN_TEMPLATE_SIZE: u32 = 16;
 enum Phase {
     #[default]
     Idle,
+    /// 動画を開き、解析の前にお手本を切り出しているところ
+    Opened,
     Analyzing,
     /// 解析が終わり、ぼかす顔を選んでいるところ
     Ready,
@@ -69,9 +71,12 @@ struct State {
     resumed_from: u64,
     /// 解析を飛ばして保存した結果を使ったか
     from_cache: bool,
+    /// 開いている動画 (解析の前にお手本を切り出すときに使う)
+    info: Option<VideoInfo>,
     /// 今の動画の、顔以外にぼかす物のお手本 (探し終えたもの)
     templates: Vec<SavedTemplate>,
-    /// 動いている処理の種類 (faces: 顔の解析、template: お手本で探す、render: 書き出し)。画面の見出しに使う
+    /// 動いている処理の種類 (faces: 顔の解析、faces_template: 顔とお手本、template: お手本だけ、render: 書き出し)。
+    /// 画面の見出しに使う
     task: &'static str,
     cancel: Arc<AtomicBool>,
 }
@@ -137,6 +142,9 @@ fn handle(mut req: Request, state: &Shared, port: u16) -> Result<()> {
             return Ok(req.respond(Response::from_string(PAGE).with_header(content_type("text/html; charset=utf-8")))?);
         }
         (Method::Get, "/video") => return serve_video(req, state),
+        (Method::Get, "/api/template-image") => return serve_template_image(req, state),
+        (Method::Get, "/api/video") => video_json(state),
+        (Method::Post, "/api/open") => read_json(&mut req).and_then(|body| open_video(state, &body)),
         (Method::Get, "/api/status") => Ok(status(state)),
         (Method::Get, "/api/detectors") => Ok(detectors_json()),
         (Method::Get, "/api/version") => Ok(version_json()),
@@ -199,6 +207,7 @@ fn status(state: &Shared) -> Value {
     let s = state.lock().unwrap();
     let (phase, detail) = match &s.phase {
         Phase::Idle => ("idle", Value::Null),
+        Phase::Opened => ("opened", Value::Null),
         Phase::Analyzing => ("analyzing", Value::Null),
         Phase::Ready => ("ready", Value::Null),
         Phase::Rendering => ("rendering", Value::Null),
@@ -250,17 +259,6 @@ fn analysis_json(state: &Shared) -> Result<Value> {
             })
         })
         .collect();
-    let templates: Vec<Value> = templates
-        .iter()
-        .map(|t| {
-            json!({
-                "id": t.id,
-                "frame": t.frame,
-                "rect": t.rect,
-                "found": t.faces.as_ref().map_or(0, |f| f.len()),
-            })
-        })
-        .collect();
     Ok(json!({
         "width": w,
         "height": h,
@@ -268,7 +266,7 @@ fn analysis_json(state: &Shared) -> Result<Value> {
         "frames": a.frames,
         "hold": a.hold,
         "tracks": tracks,
-        "templates": templates,
+        "templates": templates_json(&templates),
         "selection": cache.and_then(|c| c.load_selection()),
     }))
 }
@@ -309,10 +307,12 @@ fn start_job(
         let mut s = state.lock().unwrap();
         s.phase = match result {
             Ok(phase) => phase,
-            // 中止したら、解析済みなら選ぶ画面に、そうでなければ最初に戻る
+            // 中止したら、解析済みなら選ぶ画面に、そうでなければお手本を切り出す画面に戻る
             Err(e) if e.is::<Interrupted>() => {
                 if s.analysis.is_some() {
                     Phase::Ready
+                } else if s.info.is_some() {
+                    Phase::Opened
                 } else {
                     Phase::Idle
                 }
@@ -409,30 +409,56 @@ fn start_analyze(state: &Shared, body: &Value) -> Result<Value> {
     if body["force"].as_bool() == Some(true) {
         cache.clear();
     }
+    let info = probe(&input)?;
     let saved = cache.load();
+    // まだ探していないお手本 (解析の前に登録したものや、前に探すのを止めたもの) は、顔と同じフレームで探す
+    let pending: Vec<Pending> = cache
+        .templates()
+        .into_iter()
+        .filter(|t| t.faces.is_none())
+        .filter_map(|saved| match Template::load(&saved.image) {
+            Ok(t) => Some(Pending {
+                saved,
+                detector: TemplateDetector::new(vec![t]),
+                found: BTreeMap::new(),
+            }),
+            Err(e) => {
+                eprintln!("お手本 #{} を読めません: {e:#}", saved.id);
+                None
+            }
+        })
+        .collect();
+    // お手本を探すときは、解析済みのフレームもデコードして探すので、読み飛ばしにはならない
     let resumed_from = match &saved {
-        Some(Saved::Partial(p)) => p.next_frame,
+        Some(Saved::Partial(p)) if pending.is_empty() => p.next_frame,
         _ => 0,
+    };
+    let task = match (&saved, pending.is_empty()) {
+        (_, true) => "faces",
+        (Some(Saved::Complete { .. }), false) => "template",
+        (_, false) => "faces_template",
     };
     let shared = state.clone();
     let path = input.clone();
-    start_job(state, Phase::Analyzing, "faces", input, move |progress, cancel| {
+    start_job(state, Phase::Analyzing, task, input, move |progress, cancel| {
         {
             let mut s = shared.lock().unwrap();
             s.analysis = None;
+            s.info = Some(info);
             s.templates = Vec::new();
             s.cache = Some(cache.clone());
             s.resumed_from = resumed_from;
             s.from_cache = matches!(saved, Some(Saved::Complete { .. }));
         }
+        let hold = opts.hold_frames.max(opts.detect_every.max(1) - 1);
         let analysis = match saved {
-            Some(Saved::Complete { frames, faces }) => Analysis {
+            Some(Saved::Complete { frames, faces }) if pending.is_empty() => Analysis {
                 info: probe(&path)?,
                 frames,
-                hold: opts.hold_frames.max(opts.detect_every.max(1) - 1),
+                hold,
                 faces,
             },
-            saved => {
+            saved if pending.is_empty() => {
                 let resume = match saved {
                     Some(Saved::Partial(p)) => p,
                     _ => Partial::default(),
@@ -443,8 +469,8 @@ fn start_analyze(state: &Shared, body: &Value) -> Result<Value> {
                 }
                 analysis
             }
+            saved => analyze_with_templates(&path, &opts, &cache, saved, pending, progress, cancel)?,
         };
-        // 探し終えていないお手本 (途中で止めたもの) は使わない
         let templates: Vec<SavedTemplate> = cache.templates().into_iter().filter(|t| t.faces.is_some()).collect();
         let tracks = all_tracks(&analysis, &templates);
         let mut s = shared.lock().unwrap();
@@ -453,6 +479,81 @@ fn start_analyze(state: &Shared, body: &Value) -> Result<Value> {
         Ok(Phase::Ready)
     })?;
     Ok(json!({}))
+}
+
+/// まだ探していないお手本と、探している途中で見つけた場所
+struct Pending {
+    saved: SavedTemplate,
+    detector: TemplateDetector,
+    found: BTreeMap<u64, Vec<FaceBox>>,
+}
+
+/// 顔と、まだ探していないお手本を同じフレームで探し、別々に保存する。
+/// 顔の解析が済んでいるフレーム (保存した結果) では顔を検出し直さず、お手本だけを探す
+fn analyze_with_templates(
+    path: &Path,
+    opts: &Options,
+    cache: &Cache,
+    saved: Option<Saved>,
+    mut pending: Vec<Pending>,
+    progress: &mut dyn FnMut(u64, Option<u64>),
+    cancel: &AtomicBool,
+) -> Result<Analysis> {
+    let info = probe(path)?;
+    let (faces_from, done) = match saved {
+        Some(Saved::Complete { faces, .. }) => (u64::MAX, faces),
+        Some(Saved::Partial(p)) => (p.next_frame, p.faces),
+        None => (0, BTreeMap::new()),
+    };
+    let faces_complete = faces_from == u64::MAX;
+    let mut faces = if faces_complete {
+        None
+    } else {
+        Some(create_detector(info.width, info.height, &opts.detector)?)
+    };
+    let mut detect = |index: u64, frame: Frame<'_>| -> Result<Vec<FaceBox>> {
+        let found = match faces.as_mut() {
+            Some(d) if index >= faces_from => d.detect(frame)?,
+            _ => done.get(&index).cloned().unwrap_or_default(),
+        };
+        for p in pending.iter_mut() {
+            let boxes = p.detector.detect(frame)?;
+            if !boxes.is_empty() {
+                p.found.insert(index, boxes);
+            }
+        }
+        Ok(found)
+    };
+    // 顔の解析が済んでいれば、保存した結果を途中経過で上書きしない
+    let mut no_checkpoint = |_: &Partial, _: bool| Ok(());
+    let mut checkpoint = checkpointer(cache);
+    let analysis = analyze_with(
+        path,
+        info,
+        &mut detect,
+        opts,
+        Partial::default(),
+        if faces_complete {
+            &mut no_checkpoint
+        } else {
+            &mut checkpoint
+        },
+        Some(progress),
+        cancel,
+    )?;
+    if !faces_complete && let Err(e) = cache.save_complete(analysis.frames, &analysis.faces) {
+        eprintln!("解析結果を保存できませんでした: {e:#}");
+    }
+    for p in pending {
+        let t = SavedTemplate {
+            faces: Some(p.found),
+            ..p.saved
+        };
+        if let Err(e) = cache.save_template(&t) {
+            eprintln!("お手本 #{} で見つけた場所を保存できませんでした: {e:#}", t.id);
+        }
+    }
+    Ok(analysis)
 }
 
 /// 顔のトラックと、お手本ごとに見つけた場所のトラック (番号は TEMPLATE_TRACK_BASE を参照)
@@ -469,17 +570,89 @@ fn all_tracks(analysis: &Analysis, templates: &[SavedTemplate]) -> Vec<Track> {
     tracks
 }
 
-/// 今のフレームの範囲をお手本として切り出し、動画全体から似た場所を探し始める。
-/// body は {frame, x, y, w, h} (フレームの px)
+/// 動画を開き、解析の前にお手本を切り出せるようにする。body は {path}
+fn open_video(state: &Shared, body: &Value) -> Result<Value> {
+    let input = PathBuf::from(body["path"].as_str().unwrap_or_default().trim());
+    if !input.is_file() {
+        bail!("ファイルがありません: {}", input.display());
+    }
+    let info = probe(&input)?;
+    let cache = Cache::for_video(&input)?;
+    let mut s = state.lock().unwrap();
+    if matches!(s.phase, Phase::Analyzing | Phase::Rendering) {
+        bail!("処理中です。終わるか中止してからやり直してください");
+    }
+    s.phase = Phase::Opened;
+    s.input = Some(input);
+    s.info = Some(info);
+    s.analysis = None;
+    s.templates = Vec::new();
+    s.cache = Some(cache);
+    Ok(json!({}))
+}
+
+/// 開いている動画の大きさ・フレームレートと、保存してあるお手本
+fn video_json(state: &Shared) -> Result<Value> {
+    let s = state.lock().unwrap();
+    let (Some(info), Some(cache)) = (&s.info, &s.cache) else {
+        bail!("動画を開いていません");
+    };
+    Ok(json!({
+        "width": info.width,
+        "height": info.height,
+        "fps": info.fps.as_f64(),
+        "frames": info.frame_count,
+        "templates": templates_json(&cache.templates()),
+    }))
+}
+
+/// お手本の一覧。found は見つけたフレームの数で、まだ探していなければ null
+fn templates_json(templates: &[SavedTemplate]) -> Vec<Value> {
+    templates
+        .iter()
+        .map(|t| {
+            json!({
+                "id": t.id,
+                "frame": t.frame,
+                "rect": t.rect,
+                "found": t.faces.as_ref().map(|f| f.len()),
+            })
+        })
+        .collect()
+}
+
+/// お手本の画像を返す
+fn serve_template_image(req: Request, state: &Shared) -> Result<()> {
+    let id = req
+        .url()
+        .split_once('?')
+        .and_then(|(_, q)| q.strip_prefix("id="))
+        .and_then(|v| v.parse::<u64>().ok());
+    let cache = state.lock().unwrap().cache.clone();
+    let data = match (id, cache) {
+        (Some(id), Some(c)) => std::fs::read(c.template_image(id)).ok(),
+        _ => None,
+    };
+    match data {
+        Some(d) => Ok(req.respond(Response::from_data(d).with_header(content_type("image/png")))?),
+        None => Ok(req.respond(Response::empty(404))?),
+    }
+}
+
+/// 今のフレームの範囲をお手本として切り出す。body は {frame, x, y, w, h} (フレームの px)。
+/// 解析の前なら保存するだけで、解析のときに顔と一緒に探す。解析の後なら、すぐに動画全体から似た場所を探し始める
 fn start_template(state: &Shared, body: &Value) -> Result<Value> {
-    let (input, analysis, cache) = {
+    let (input, info, analysis, cache) = {
         let s = state.lock().unwrap();
-        match (&s.input, &s.analysis, &s.cache) {
-            (Some(i), Some(a), Some(c)) => (i.clone(), a.clone(), c.clone()),
-            _ => bail!("まだ解析していません"),
+        if matches!(s.phase, Phase::Analyzing | Phase::Rendering) {
+            bail!("処理中です。終わるか中止してからやり直してください");
+        }
+        let info = s.analysis.as_ref().map(|a| a.0.info.clone()).or_else(|| s.info.clone());
+        match (&s.input, info, &s.cache) {
+            (Some(i), Some(info), Some(c)) => (i.clone(), info, s.analysis.clone(), c.clone()),
+            _ => bail!("動画を開いていません"),
         }
     };
-    let info = &analysis.0.info;
     let num = |k: &str| {
         body[k]
             .as_f64()
@@ -529,18 +702,20 @@ fn start_template(state: &Shared, body: &Value) -> Result<Value> {
         faces: None,
     };
     cache.save_template(&saved)?;
+    let Some(analysis) = analysis else {
+        return Ok(json!({ "id": id, "searching": false }));
+    };
 
     let shared = state.clone();
     let path = input.clone();
+    let job_cache = cache.clone();
     let result = start_job(state, Phase::Analyzing, "template", input, move |progress, cancel| {
-        let opts = Options::default();
-        let info = probe(&path)?;
-        let detector = Box::new(TemplateDetector::new(vec![template]));
+        let mut detector = TemplateDetector::new(vec![template]);
         let found = analyze_with(
             &path,
             info,
-            detector,
-            &opts,
+            &mut |_, frame| detector.detect(frame),
+            &Options::default(),
             Partial::default(),
             &mut |_, _| Ok(()),
             Some(progress),
@@ -550,12 +725,12 @@ fn start_template(state: &Shared, body: &Value) -> Result<Value> {
             Ok(a) => a,
             Err(e) => {
                 // 途中で止めたお手本は残さない
-                let _ = cache.delete_template(id);
+                let _ = job_cache.delete_template(id);
                 return Err(e);
             }
         };
         saved.faces = Some(found.faces);
-        cache.save_template(&saved)?;
+        job_cache.save_template(&saved)?;
         let mut s = shared.lock().unwrap();
         s.templates.push(saved);
         let tracks = all_tracks(&analysis.0, &s.templates);
@@ -563,17 +738,10 @@ fn start_template(state: &Shared, body: &Value) -> Result<Value> {
         Ok(Phase::Ready)
     });
     if let Err(e) = result {
-        let _ = cache_delete_template(state, id);
+        let _ = cache.delete_template(id);
         return Err(e);
     }
-    Ok(json!({ "id": id }))
-}
-
-fn cache_delete_template(state: &Shared, id: u64) -> Result<()> {
-    match state.lock().unwrap().cache.clone() {
-        Some(c) => c.delete_template(id),
-        None => Ok(()),
-    }
+    Ok(json!({ "id": id, "searching": true }))
 }
 
 /// お手本と、それで見つけた場所を消す。body は {id}
@@ -585,13 +753,15 @@ fn delete_template(state: &Shared, body: &Value) -> Result<Value> {
     if matches!(s.phase, Phase::Analyzing | Phase::Rendering) {
         bail!("処理中です。終わるか中止してから消してください");
     }
-    let (Some(cache), Some(analysis)) = (s.cache.clone(), s.analysis.clone()) else {
-        bail!("まだ解析していません");
+    let Some(cache) = s.cache.clone() else {
+        bail!("動画を開いていません");
     };
     cache.delete_template(id)?;
     s.templates.retain(|t| t.id != id);
-    let tracks = all_tracks(&analysis.0, &s.templates);
-    s.analysis = Some(Arc::new((analysis.0.clone(), tracks)));
+    if let Some(analysis) = s.analysis.clone() {
+        let tracks = all_tracks(&analysis.0, &s.templates);
+        s.analysis = Some(Arc::new((analysis.0.clone(), tracks)));
+    }
     Ok(json!({}))
 }
 

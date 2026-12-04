@@ -72,6 +72,11 @@ impl Cache {
         })
     }
 
+    /// 検出器を決める前の、お手本だけを扱う保存先 (解析結果と選択は読み書きしない)
+    pub fn for_video(input: &Path) -> Result<Self> {
+        Self::new(input, "video", String::new())
+    }
+
     pub fn key(&self) -> &str {
         &self.key
     }
@@ -130,6 +135,11 @@ impl Cache {
     pub fn clear(&self) {
         let _ = std::fs::remove_file(&self.path);
         let _ = std::fs::remove_file(self.selection_path());
+    }
+
+    /// お手本の画像の保存先
+    pub fn template_image(&self, id: u64) -> PathBuf {
+        self.template_path(id, "png")
     }
 
     fn template_path(&self, id: u64, ext: &str) -> PathBuf {
