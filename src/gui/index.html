@@ -94,6 +94,17 @@ aside .foot .hint { color: var(--muted); font-size: 12px; }
 .manual-row.active { background: var(--soft); outline: 2px solid var(--manual); }
 .manual-row .name { font-weight: 600; min-width: 28px; color: var(--manual); }
 .manual-row button { padding: 3px 8px; font-size: 12px; }
+#caches { margin-top: 32px; text-align: left; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; }
+#caches .head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; padding: 10px 12px;
+                border-bottom: 1px solid var(--line); }
+#caches h3 { font-size: 14px; margin: 0; color: var(--text); }
+#caches .head span { font-size: 12px; }
+.cache-row { display: flex; gap: 12px; align-items: center; padding: 8px 12px; border-bottom: 1px solid var(--line); }
+.cache-row:last-child { border-bottom: 0; }
+.cache-row .info { flex: 1; min-width: 0; }
+.cache-row .name { color: var(--text); font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cache-row .sub { font-size: 12px; }
+.cache-row button { padding: 3px 10px; font-size: 12px; color: var(--drop); }
 </style>
 </head>
 <body>
@@ -113,6 +124,10 @@ aside .foot .hint { color: var(--muted); font-size: 12px; }
     <p>動画全体の顔を検出したあと、ぼかす場所を一覧から選んで書き出せます。<br>
        書き出しは元の動画から 1 回だけエンコードします。</p>
     <p id="detector-hint"></p>
+    <div id="caches" hidden>
+      <div class="head"><h3>保存してある解析</h3><span id="caches-total"></span></div>
+      <div id="cache-list"></div>
+    </div>
   </section>
   <section id="busy" class="notice" hidden>
     <h2 id="busy-title"></h2>
@@ -202,7 +217,9 @@ function fmtTime(sec) {
   return h ? `${h}:${String(m % 60).padStart(2, "0")}:${ss}` : `${m}:${ss}`;
 }
 
+let shownSection = null;
 function show(section) {
+  shownSection = section;
   for (const id of ["welcome", "busy", "failed", "review"]) $(id).hidden = id !== section;
 }
 
@@ -226,6 +243,7 @@ async function poll() {
   } else if (s.phase === "ready" || s.phase === "done") {
     if (lastPhase !== s.phase || !analysis) await enterReview(s);
   } else {
+    if (shownSection !== "welcome") loadCaches();
     show("welcome");
   }
   lastPhase = s.phase;
@@ -512,11 +530,57 @@ function saveSelectionSoon() {
   }, 500);
 }
 
+// ---- 保存してある解析 ----
+// 動画ごとに、すべての検出器の解析結果と選択をまとめて消せる
+let detectorLabels = {};
+
+function fmtBytes(n) {
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / 1024 / 1024).toFixed(1)} MB`;
+}
+
+async function loadCaches() {
+  let caches;
+  try { ({ caches } = await api("/api/caches")); } catch (e) { console.error(e); return; }
+  const list = $("cache-list");
+  list.innerHTML = "";
+  $("caches").hidden = caches.length === 0;
+  $("caches-total").textContent = `${caches.length} 本・${fmtBytes(caches.reduce((n, c) => n + c.bytes, 0))}`;
+  for (const c of caches) {
+    const name = c.input ? c.input.split("/").pop() : `名前不明 (${c.key})`;
+    const detectors = c.detectors.map((d) => {
+      const status = d.status === "complete" ? "解析済み"
+        : d.status === "partial" ? `途中 (${d.next_frame} フレームまで)` : null;
+      return [detectorLabels[d.name] ?? d.name, status, d.selection && "選択あり"].filter(Boolean).join(" ");
+    }).join(" / ");
+    const row = Object.assign(document.createElement("div"), { className: "cache-row" });
+    const info = Object.assign(document.createElement("div"), { className: "info" });
+    info.append(
+      Object.assign(document.createElement("div"), { className: "name", textContent: name, title: c.input ?? "" }),
+      Object.assign(document.createElement("div"), {
+        className: "sub",
+        textContent: `${detectors}  ・  ${new Date(c.modified * 1000).toLocaleString("ja-JP")}  ・  ${fmtBytes(c.bytes)}`,
+      }),
+    );
+    const del = Object.assign(document.createElement("button"), { textContent: "削除" });
+    del.onclick = async () => {
+      if (!confirm(`「${name}」の保存してある解析結果と選択をすべて消しますか?\n次に開くときは最初から解析します。`)) return;
+      try { await api("/api/caches/delete", { key: c.key }); } catch (e) { alert(e.message); }
+      loadCaches();
+    };
+    row.append(info, del);
+    list.append(row);
+  }
+}
+
 // 検出器の一覧はサーバーが返す (この OS で使えるものだけ)。前回選んだものを覚えておく
 async function loadDetectors() {
   const { default: fallback, choices } = await api("/api/detectors");
   const select = $("detector");
   for (const c of choices) select.append(new Option(c.label, c.value));
+  detectorLabels = Object.fromEntries(choices.map((c) => [c.value, c.label]));
+  if (shownSection === "welcome") loadCaches();
   let saved = null;
   try { saved = localStorage.getItem("detector"); } catch {}
   select.value = choices.some((c) => c.value === saved) ? saved : fallback;
