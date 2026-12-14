@@ -23,6 +23,7 @@ use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 use clap::ValueEnum;
 use face_blur::blur::{ManualBlur, expand_box};
 use face_blur::detector::{Detect, DetectorKind, DetectorOptions, FaceBox, Frame, Source, create_detector};
+use face_blur::follow::box_at;
 use face_blur::pipeline::{Analysis, Interrupted, Options, Partial, analyze, analyze_with, render};
 use face_blur::review::{Track, build_tracks, kept_faces};
 use face_blur::template::{Template, TemplateDetector};
@@ -227,7 +228,8 @@ fn status(state: &Shared) -> Value {
     })
 }
 
-/// 解析結果をトラックの一覧にして返す。矩形は実際にぼかす範囲 (padding で広げた後)
+/// 解析結果をトラックの一覧にして返す。矩形は実際にぼかす範囲 (padding で広げた後)。
+/// faces は検出したフレームの矩形、regions はぼかす各フレームの矩形
 fn analysis_json(state: &Shared) -> Result<Value> {
     let (analysis, cache, templates) = {
         let s = state.lock().unwrap();
@@ -248,6 +250,16 @@ fn analysis_json(state: &Shared) -> Result<Value> {
                     expand_box(b, padding, w, h).map(|(x0, y0, x1, y1)| json!([frame, x0, y0, x1 - x0, y1 - y0]))
                 })
                 .collect();
+            // 各フレームで実際にぼかす範囲 (書き出しと同じ規則。follow を参照)
+            let hold = a.hold as u64;
+            let regions: Vec<Value> = (t.first().saturating_sub(hold)..=t.last() + hold)
+                .filter(|&frame| frame < a.frames)
+                .filter_map(|frame| {
+                    let b = box_at(t, frame, hold)?;
+                    let padding = if b.source == Source::Template { 0.0 } else { padding };
+                    expand_box(&b, padding, w, h).map(|(x0, y0, x1, y1)| json!([frame, x0, y0, x1 - x0, y1 - y0]))
+                })
+                .collect();
             let (best_frame, best) = t.best();
             json!({
                 "id": t.id,
@@ -255,6 +267,7 @@ fn analysis_json(state: &Shared) -> Result<Value> {
                 "last": t.last(),
                 "best": { "frame": best_frame, "x": best.x, "y": best.y, "w": best.w, "h": best.h },
                 "faces": faces,
+                "regions": regions,
                 "template": (t.id >= TEMPLATE_TRACK_BASE).then_some(t.id / TEMPLATE_TRACK_BASE),
             })
         })

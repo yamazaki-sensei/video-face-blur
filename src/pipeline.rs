@@ -17,6 +17,7 @@ use anyhow::{Result, anyhow, bail};
 
 use crate::blur::{BlurOptions, Blurrer, ManualBlur};
 use crate::detector::{DetectorOptions, FaceBox, Frame, Source, create_detector};
+use crate::follow;
 use crate::interval::TimeRange;
 use crate::video_io::{EncodeOptions, FrameReader, FrameSink, FrameSource, VideoInfo, VideoWriter, probe};
 
@@ -357,7 +358,8 @@ pub struct RunCounts {
 /// 検出結果を前後 hold フレームに広げてぼかしをかける本体。
 ///
 /// 検出の取りこぼしによるちらつき(1〜数フレームだけ顔が見える)を防ぐため、
-/// 各フレームでは前後 hold フレームで検出された顔もまとめてぼかす。
+/// 各フレームでは前後 hold フレームで検出された顔も使う。同じ顔の検出はつないで、
+/// そのフレームでの位置を補間した矩形 1 つにする ([`follow::boxes_at`])。
 /// そのため hold フレーム分をバッファしてから書き出す。
 ///
 /// schedule.ignore の区間では顔を検出せず、前後のフレームで見つかった顔もぼかさない(元のまま書き出す)。
@@ -400,7 +402,6 @@ pub fn run<S: FrameSource + Send, W: FrameSink + Send>(
             let mut pending: VecDeque<Vec<u8>> = VecDeque::new();
             let mut detections: VecDeque<Vec<FaceBox>> = VecDeque::new();
             let mut first_index: u64 = 0; // detections[0] のフレーム番号
-            let mut boxes: Vec<FaceBox> = Vec::new();
 
             let mut emit = |pending: &mut VecDeque<Vec<u8>>,
                             detections: &mut VecDeque<Vec<FaceBox>>,
@@ -409,15 +410,12 @@ pub fn run<S: FrameSource + Send, W: FrameSink + Send>(
              -> Result<()> {
                 let mut frame = pending.pop_front().expect("pending frame");
                 let index = frames - pending.len() as u64 - 1; // これから書き出すフレームの番号
-                let lo = index.saturating_sub(hold as u64);
-                let hi = index + hold as u64;
-                boxes.clear();
-                for (i, dets) in detections.iter().enumerate() {
-                    let n = *first_index + i as u64;
-                    if lo <= n && n <= hi {
-                        boxes.extend_from_slice(dets);
-                    }
-                }
+                // 前後 hold フレームの検出から、顔ごとにこのフレームの位置を求める (follow を参照)
+                let window = detections
+                    .iter()
+                    .enumerate()
+                    .map(|(i, dets)| (*first_index + i as u64, dets.as_slice()));
+                let boxes = follow::boxes_at(index, hold as u64, window);
                 if !schedule.ignored(index) && blur(index, &mut frame, &boxes) {
                     match blurred.last_mut() {
                         Some(r) if r.end == index => r.end += 1,
@@ -463,7 +461,6 @@ pub fn run<S: FrameSource + Send, W: FrameSink + Send>(
             while !pending.is_empty() {
                 emit(&mut pending, &mut detections, &mut first_index, frames)?;
             }
-            drop(emit);
             Ok(RunCounts { frames, blurred })
         })();
 
@@ -729,7 +726,7 @@ mod tests {
         let o = fake_run(4, &[0, 3], 5, 1);
         assert_eq!(o.written, vec![0, 1, 2, 3]);
         assert_eq!(o.blurred_at.keys().copied().collect::<Vec<_>>(), vec![0, 1, 2, 3]);
-        assert_eq!(o.blurred_at[&0], 2, "前後の検出結果をどちらも使う");
+        assert_eq!(o.blurred_at[&0], 1, "前後で見つかった同じ顔は 1 つの矩形にまとめる");
     }
 
     #[test]
