@@ -2,6 +2,7 @@
 
 pub mod blur;
 pub mod detector;
+pub mod follow;
 pub mod interval;
 pub mod mediapipe;
 pub mod pipeline;

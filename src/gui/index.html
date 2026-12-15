@@ -470,16 +470,16 @@ async function makeThumbnails() {
 }
 
 // ---- プレビュー ----
-// フレーム i では、前後 hold フレームで検出した顔をまとめてぼかす (書き出しと同じ規則)
+// フレーム i でぼかす範囲。トラックごとに、前後 hold フレームの検出から求めた矩形 1 つ (サーバーで書き出しと同じ規則で求めたもの)
 function regionsAt(frame) {
   const out = [];
   const { hold } = analysis;
   for (const t of analysis.tracks) {
     if (frame < t.first - hold || frame > t.last + hold) continue;
-    const faces = t.faces;
-    let lo = 0, hi = faces.length;
-    while (lo < hi) { const mid = (lo + hi) >> 1; faces[mid][0] < frame - hold ? lo = mid + 1 : hi = mid; }
-    for (let i = lo; i < faces.length && faces[i][0] <= frame + hold; i++) out.push([t.id, faces[i]]);
+    const regions = t.regions;
+    let lo = 0, hi = regions.length;
+    while (lo < hi) { const mid = (lo + hi) >> 1; regions[mid][0] < frame ? lo = mid + 1 : hi = mid; }
+    if (lo < regions.length && regions[lo][0] === frame) out.push([t.id, regions[lo]]);
   }
   return out;
 }
