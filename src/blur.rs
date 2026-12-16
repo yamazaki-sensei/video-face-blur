@@ -79,14 +79,23 @@ impl ManualBlur {
     }
 }
 
-/// 矩形を padding(割合)だけ広げ、画面内に収めた整数矩形 (x0, y0, x1, y1) を返す。
-pub fn expand_box(b: &FaceBox, padding: f32, width: u32, height: u32) -> Option<(u32, u32, u32, u32)> {
+/// 矩形を padding(割合)だけ広げた整数矩形 (x0, y0, x1, y1)。画面からはみ出してもよい
+fn expand_box_unclipped(b: &FaceBox, padding: f32) -> (i64, i64, i64, i64) {
     // YuNet の矩形は額・顎がやや切れるので、縦方向を少し多めに広げる
     let (px, py) = (b.w * padding, b.h * padding * 1.2);
-    let x0 = (b.x - px).floor().max(0.0) as i64;
-    let y0 = (b.y - py).floor().max(0.0) as i64;
-    let x1 = ((b.x + b.w + px).ceil() as i64).min(width as i64);
-    let y1 = ((b.y + b.h + py).ceil() as i64).min(height as i64);
+    (
+        (b.x - px).floor() as i64,
+        (b.y - py).floor() as i64,
+        (b.x + b.w + px).ceil() as i64,
+        (b.y + b.h + py).ceil() as i64,
+    )
+}
+
+/// 矩形を padding(割合)だけ広げ、画面内に収めた整数矩形 (x0, y0, x1, y1) を返す。
+pub fn expand_box(b: &FaceBox, padding: f32, width: u32, height: u32) -> Option<(u32, u32, u32, u32)> {
+    let (x0, y0, x1, y1) = expand_box_unclipped(b, padding);
+    let (x0, y0) = (x0.max(0), y0.max(0));
+    let (x1, y1) = (x1.min(width as i64), y1.min(height as i64));
     if x1 - x0 < 2 || y1 - y0 < 2 {
         return None;
     }
@@ -176,6 +185,15 @@ fn ellipse_mask(w: usize, h: usize, feather: bool) -> Vec<u8> {
         m.iter_mut().for_each(|v| *v = (*v * 1.6).clamp(0.0, 1.0));
     }
     m.into_iter().map(|v| (v * 255.0).round() as u8).collect()
+}
+
+/// 画面で切れる前の矩形 (w x h) と、その中で画面内に残った部分の左上 (dx, dy)
+#[derive(Debug, Clone, Copy)]
+struct MaskWindow {
+    w: usize,
+    h: usize,
+    dx: usize,
+    dy: usize,
 }
 
 /// ぼかし処理。リサイズ用のバッファとマスクを使い回す。
@@ -269,19 +287,27 @@ impl Blurrer {
                 } else {
                     self.opts.padding
                 };
-                expand_box(b, padding, width, height)
+                // 画面の端で切れても楕円(手動なら円)の形を保つため、マスクは切る前の大きさで作る
+                let full = expand_box_unclipped(b, padding);
+                expand_box(b, padding, width, height).map(|clipped| (clipped, full))
             })
-            .map(|(x0, y0, x1, y1)| {
+            .map(|((x0, y0, x1, y1), (fx0, fy0, fx1, fy1))| {
                 let (x0, y0, x1, y1) = (x0 as usize, y0 as usize, x1 as usize, y1 as usize);
                 let mut patch = Vec::with_capacity((x1 - x0) * (y1 - y0) * 3);
                 for y in y0..y1 {
                     patch.extend_from_slice(&frame[y * stride + x0 * 3..y * stride + x1 * 3]);
                 }
-                (x0, y0, x1 - x0, y1 - y0, patch)
+                let full = MaskWindow {
+                    w: (fx1 - fx0) as usize,
+                    h: (fy1 - fy0) as usize,
+                    dx: (x0 as i64 - fx0) as usize,
+                    dy: (y0 as i64 - fy0) as usize,
+                };
+                (x0, y0, x1 - x0, y1 - y0, patch, full)
             })
             .collect();
 
-        for (x0, y0, pw, ph, patch) in patches {
+        for (x0, y0, pw, ph, patch, full) in patches {
             let blurred = self.blurred_patch(&patch, pw, ph);
             if self.opts.shape == Shape::Rect {
                 for y in 0..ph {
@@ -290,12 +316,13 @@ impl Blurrer {
                 }
                 continue;
             }
-            let mask = self.mask(pw, ph).to_vec();
+            let mask = self.mask(full.w, full.h);
             for y in 0..ph {
                 let row = (y0 + y) * stride + x0 * 3;
                 let dst = &mut frame[row..row + pw * 3];
                 let src = &blurred[y * pw * 3..(y + 1) * pw * 3];
-                let m = &mask[y * pw..(y + 1) * pw];
+                let mrow = (full.dy + y) * full.w + full.dx;
+                let m = &mask[mrow..mrow + pw];
                 for ((d, s), &a) in dst.as_chunks_mut::<3>().0.iter_mut().zip(src.as_chunks::<3>().0).zip(m) {
                     let a = a as u32;
                     if a == 0 {
@@ -452,6 +479,27 @@ mod tests {
         );
         // 外接する正方形の中でも、角 (中心から 51px) は円の外。ふちのぼかしは 6px までしか広がらない
         assert!(!changed(136, 136), "正方形の角は円の外");
+    }
+
+    #[test]
+    fn manual_blur_stays_a_circle_at_the_frame_edge() {
+        let (w, h) = (200usize, 200usize);
+        let original = noise(w, h);
+        let mut frame = original.clone();
+        // 中心が左端から 10px。円の左側 30px は画面の外
+        let m = ManualBlur {
+            x: 10.0,
+            y: 100.0,
+            radius: 40.0,
+            start: 0.0,
+            end: 1.0,
+        };
+        Blurrer::new(BlurOptions::default()).apply(&mut frame, w as u32, h as u32, &[m.face_box()]);
+        let changed = |x: usize, y: usize| (0..3).any(|c| frame[(y * w + x) * 3 + c] != original[(y * w + x) * 3 + c]);
+        // 中心から 31px。切れた 50x80 の矩形に楕円をはめると、この点は外になる
+        assert!(changed(2, 130), "円の内側は画面の端でもぼける");
+        assert!(changed(2, 70), "上下対称");
+        assert!(!changed(10, 147) && !changed(10, 53), "半径の外");
     }
 
     #[test]
